@@ -46,6 +46,7 @@ private:
   double externalJointTorqueNormNm_ = 0;
   smplh_contact::Selection contactSelection_;
   double selectedTorqueForceN_ = 0;
+  double selectedObserverForceN_ = 0;
   double selectedMujocoForceN_ = 0;
   double selectedForceDifferenceN_ = 0;
   double selectedContactPointDistanceM_ = 0;
@@ -63,7 +64,6 @@ private:
   int activePairs_ = 0;
   double maxSoftSlack_ = 0;
   double limitingSpeed_ = 0;
-  std::array<double, 98> pairSpeedBudget_{};
   std::array<double, 98> pairSoftSlack_{};
   // The limiting pair has the smallest speed margin. The plotted pair has
   // the smallest geometric clearance; they need not be the same pair.
