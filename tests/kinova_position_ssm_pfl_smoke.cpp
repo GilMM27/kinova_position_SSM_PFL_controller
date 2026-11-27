@@ -1,10 +1,11 @@
-#include "../src/KinovaPositionSSMPFLController.h"
 #include <mc_rbdyn/RobotLoader.h>
 #include <mc_solver/TVMQPSolver.h>
 #include <mc_tvm/Robot.h>
+#include "../src/KinovaPositionSSMPFLController.h"
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <stdexcept>
-#include <array>
 
 int main(int argc, char ** argv)
 {
@@ -20,21 +21,19 @@ int main(int argc, char ** argv)
   config("PositionTask").remove("Stiffness");
   auto module = mc_rbdyn::RobotLoader::get_robot_module("Kinova");
   KinovaPositionSSMPFLController controller(module, 0.001, config);
+  if(!controller.gui()->hasElement({"SSM+PFL", "Pairs", "head"}, "joint_1"))
+    throw std::runtime_error("SSM+PFL pair GUI control is missing");
   if(controller.solver().backend() != mc_solver::QPSolver::Backend::TVM)
     throw std::runtime_error("position controller did not select TVM");
-  if(!controller.robots().hasRobot("ground"))
-    throw std::runtime_error("position controller did not load ground");
+  if(!controller.robots().hasRobot("ground")) throw std::runtime_error("position controller did not load ground");
   const auto & tasks = controller.solver().tasks();
   auto * task = tasks.size() == 2 ? dynamic_cast<mc_tasks::PositionTask *>(tasks.front()) : nullptr;
   auto * posture = tasks.size() == 2 ? dynamic_cast<mc_tasks::PostureTask *>(tasks.back()) : nullptr;
-  if(!task || task->name() != "KinovaToolPosition")
-    throw std::runtime_error("unexpected position task setup");
+  if(!task || task->name() != "KinovaToolPosition") throw std::runtime_error("unexpected position task setup");
   if(!posture || posture->name() != "KinovaPreferredPosture")
     throw std::runtime_error("preferred posture task is missing");
-  if(std::abs(task->weight() - 5.0) > 1e-12)
-    throw std::runtime_error("position task default weight is not 5");
-  if(std::abs(task->stiffness() - 2.0) > 1e-12)
-    throw std::runtime_error("position task default stiffness is not 2");
+  if(std::abs(task->weight() - 5.0) > 1e-12) throw std::runtime_error("position task default weight is not 5");
+  if(std::abs(task->stiffness() - 2.0) > 1e-12) throw std::runtime_error("position task default stiffness is not 2");
   if(std::abs(posture->weight() - 0.1) > 1e-12 || std::abs(posture->stiffness() - 1.0) > 1e-12)
     throw std::runtime_error("preferred posture task default gains are incorrect");
   auto displacedPosture = controller.robot().q();
@@ -57,10 +56,9 @@ int main(int argc, char ** argv)
   snapshot.ready = true;
   snapshot.sample_simulation_time = 0.001;
   snapshot.sequence = 1;
-  const std::array<const char *, 14> regions = {{"head", "torso", "left_upper_arm", "left_forearm", "left_hand",
-                                                 "right_upper_arm", "right_forearm", "right_hand", "left_thigh",
-                                                 "left_lower_leg", "left_foot", "right_thigh", "right_lower_leg",
-                                                 "right_foot"}};
+  const std::array<const char *, 14> regions = {
+      {"head", "torso", "left_upper_arm", "left_forearm", "left_hand", "right_upper_arm", "right_forearm", "right_hand",
+       "left_thigh", "left_lower_leg", "left_foot", "right_thigh", "right_lower_leg", "right_foot"}};
   const Eigen::Vector3d witness = controller.robot().bodyPosW("bracelet_link").translation();
   for(const char * region : regions)
     for(int joint = 1; joint <= 7; ++joint)
@@ -85,25 +83,55 @@ int main(int argc, char ** argv)
   if((task->position() - target).norm() > 1e-10)
     throw std::runtime_error("valid sample unexpectedly cancelled GUI target");
 
+  mc_solver::SSMPFLConstraint * safety = nullptr;
+  for(auto * constraint : controller.solver().constraints())
+    if(auto * candidate = dynamic_cast<mc_solver::SSMPFLConstraint *>(constraint)) safety = candidate;
+  if(!safety || safety->rows().norm() < 1e-12) throw std::runtime_error("valid snapshot did not install SSM+PFL rows");
+  const auto & pairKeys = safety->pairs();
+  const auto pairIt = std::find(pairKeys.begin(), pairKeys.end(),
+                                std::make_pair(snapshot.regions.front().region, snapshot.regions.front().link));
+  if(pairIt == pairKeys.end()) throw std::runtime_error("first snapshot pair was not configured");
+  const auto pairIndex = static_cast<Eigen::Index>(std::distance(pairKeys.begin(), pairIt));
+  const double firstBound = safety->bounds()[pairIndex];
+  const auto fixedTaskCount = mc_solver::TVMQPSolver::from_solver(controller.solver()).problem().tasks().size();
+  snapshot.regions.front().distance = 9.0;
+  snapshot.sample_simulation_time = 0.002;
+  controller.datastore().assign(human_robot_distance::datastoreKey, snapshot);
+  if(!controller.run() || safety->bounds()[pairIndex] >= firstBound - 1.0
+     || mc_solver::TVMQPSolver::from_solver(controller.solver()).problem().tasks().size() != fixedTaskCount)
+    throw std::runtime_error("valid snapshot did not replace fixed rows");
+  snapshot.regions.front().distance = 10.0;
+
   snapshot.sample_simulation_time = -1.0;
   controller.datastore().assign(human_robot_distance::datastoreKey, snapshot);
   const auto beforeStaleQ = controller.robot().q();
   if(!controller.run()) throw std::runtime_error("controller failed while holding on stale sample");
-  if((task->position() - target).norm() > 1e-10 || controller.robot().q() != beforeStaleQ)
-    throw std::runtime_error("stale sample changed the target or command");
+  if((task->position() - target).norm() > 1e-10 || controller.robot().q() != beforeStaleQ
+     || safety->rows().norm() > 1e-12 || safety->bounds().norm() > 1e-12)
+    throw std::runtime_error("stale sample left active rows or changed the target or command");
 
   snapshot.sample_simulation_time = 0.003;
+  snapshot.regions[1] = snapshot.regions[0];
+  controller.datastore().assign(human_robot_distance::datastoreKey, snapshot);
+  if(!controller.run() || safety->rows().norm() > 1e-12)
+    throw std::runtime_error("duplicate snapshot pair left active safety rows");
+  snapshot.regions[1].link = "joint_2";
+  snapshot.sample_simulation_time = 0.004;
   snapshot.regions.front().human_velocity_valid = false;
   controller.datastore().assign(human_robot_distance::datastoreKey, snapshot);
   task->position(target);
   if(!controller.run()) throw std::runtime_error("controller failed while holding on invalid human velocity");
   if((task->position() - target).norm() > 1e-10 || controller.robot().q() != beforeStaleQ)
     throw std::runtime_error("invalid human velocity changed the target or command");
-  snapshot.sample_simulation_time = 0.004;
+  snapshot.sample_simulation_time = 0.005;
   snapshot.regions.front().human_velocity_valid = true;
   controller.datastore().assign(human_robot_distance::datastoreKey, snapshot);
-  if(!controller.run() || (task->position() - target).norm() > 1e-10)
-    throw std::runtime_error("valid measurements did not restore the saved target");
+  if(!controller.run() || (task->position() - target).norm() > 1e-10 || safety->rows().norm() < 1e-12)
+    throw std::runtime_error("valid measurements did not restore the saved target and rows");
+
+  controller.reset({controller.robot().q()});
+  if(safety->rows().norm() > 1e-12 || safety->bounds().norm() > 1e-12)
+    throw std::runtime_error("controller reset left active safety rows");
 
   config("constraints")[0].remove("Weight"); // Exercise hard speed rows without slack.
   config("PositionTask").add("Weight", 7.5);
@@ -118,8 +146,7 @@ int main(int argc, char ** argv)
   }
   snapshot.sample_simulation_time = 0.0;
   const Eigen::Vector3d heldWitness = heldController.robot().bodyPosW("bracelet_link").translation();
-  for(auto & sample : snapshot.regions)
-    sample.robot_point = {{heldWitness.x(), heldWitness.y(), heldWitness.z()}};
+  for(auto & sample : snapshot.regions) sample.robot_point = {{heldWitness.x(), heldWitness.y(), heldWitness.z()}};
   heldController.datastore().make<human_robot_distance::Snapshot>(human_robot_distance::datastoreKey, snapshot);
   auto * heldTask = dynamic_cast<mc_tasks::PositionTask *>(heldController.solver().tasks().front());
   if(!heldTask || std::abs(heldTask->weight() - 7.5) > 1e-12)
