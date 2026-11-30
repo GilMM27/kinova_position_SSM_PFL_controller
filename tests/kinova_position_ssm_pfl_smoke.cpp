@@ -2,6 +2,7 @@
 #include <mc_rbdyn/RobotLoader.h>
 #include <mc_solver/TVMQPSolver.h>
 #include <mc_tvm/Robot.h>
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <array>
@@ -18,6 +19,10 @@ int main(int argc, char ** argv)
     throw std::runtime_error("example position stiffness is not 2");
   config("PositionTask").remove("Weight"); // Exercise the controller default separately.
   config("PositionTask").remove("Stiffness");
+  auto constraintConfig = config("constraints")[0];
+  std::vector<std::string> configuredLinks = constraintConfig("Links");
+  std::reverse(configuredLinks.begin(), configuredLinks.end());
+  constraintConfig.add("Links", configuredLinks);
   auto module = mc_rbdyn::RobotLoader::get_robot_module("Kinova");
   KinovaPositionSSMPFLController controller(module, 0.001, config);
   if(controller.solver().backend() != mc_solver::QPSolver::Backend::TVM)
@@ -85,25 +90,57 @@ int main(int argc, char ** argv)
   if((task->position() - target).norm() > 1e-10)
     throw std::runtime_error("valid sample unexpectedly cancelled GUI target");
 
+  mc_solver::SSMPFLConstraint * safety = nullptr;
+  for(auto * constraint : controller.solver().constraints())
+    if(auto * candidate = dynamic_cast<mc_solver::SSMPFLConstraint *>(constraint)) safety = candidate;
+  if(!safety || safety->rows().norm() < 1e-12) throw std::runtime_error("valid snapshot did not install SSM+PFL rows");
+  const auto & pairKeys = safety->pairs();
+  if(pairKeys.front().second != configuredLinks.front())
+    throw std::runtime_error("constraint did not use the configured link order");
+  const auto pairIt = std::find(pairKeys.begin(), pairKeys.end(),
+                                std::make_pair(snapshot.regions.front().region, snapshot.regions.front().link));
+  if(pairIt == pairKeys.end()) throw std::runtime_error("first snapshot pair was not configured");
+  const auto pairIndex = static_cast<Eigen::Index>(std::distance(pairKeys.begin(), pairIt));
+  const double firstBound = safety->bounds()[pairIndex];
+  const auto fixedTaskCount = mc_solver::TVMQPSolver::from_solver(controller.solver()).problem().tasks().size();
+  snapshot.regions.front().distance = 9.0;
+  snapshot.sample_simulation_time = 0.002;
+  controller.datastore().assign(human_robot_distance::datastoreKey, snapshot);
+  if(!controller.run() || safety->bounds()[pairIndex] >= firstBound - 1.0
+     || mc_solver::TVMQPSolver::from_solver(controller.solver()).problem().tasks().size() != fixedTaskCount)
+    throw std::runtime_error("valid snapshot did not replace fixed rows");
+  snapshot.regions.front().distance = 10.0;
+
   snapshot.sample_simulation_time = -1.0;
   controller.datastore().assign(human_robot_distance::datastoreKey, snapshot);
   const auto beforeStaleQ = controller.robot().q();
   if(!controller.run()) throw std::runtime_error("controller failed while holding on stale sample");
-  if((task->position() - target).norm() > 1e-10 || controller.robot().q() != beforeStaleQ)
-    throw std::runtime_error("stale sample changed the target or command");
+  if((task->position() - target).norm() > 1e-10 || controller.robot().q() != beforeStaleQ
+     || safety->rows().norm() > 1e-12 || safety->bounds().norm() > 1e-12)
+    throw std::runtime_error("stale sample left active rows or changed the target or command");
 
   snapshot.sample_simulation_time = 0.003;
+  snapshot.regions[1] = snapshot.regions[0];
+  controller.datastore().assign(human_robot_distance::datastoreKey, snapshot);
+  if(!controller.run() || safety->rows().norm() > 1e-12)
+    throw std::runtime_error("duplicate snapshot pair left active safety rows");
+  snapshot.regions[1].link = "joint_2";
+  snapshot.sample_simulation_time = 0.004;
   snapshot.regions.front().human_velocity_valid = false;
   controller.datastore().assign(human_robot_distance::datastoreKey, snapshot);
   task->position(target);
   if(!controller.run()) throw std::runtime_error("controller failed while holding on invalid human velocity");
   if((task->position() - target).norm() > 1e-10 || controller.robot().q() != beforeStaleQ)
     throw std::runtime_error("invalid human velocity changed the target or command");
-  snapshot.sample_simulation_time = 0.004;
+  snapshot.sample_simulation_time = 0.005;
   snapshot.regions.front().human_velocity_valid = true;
   controller.datastore().assign(human_robot_distance::datastoreKey, snapshot);
-  if(!controller.run() || (task->position() - target).norm() > 1e-10)
-    throw std::runtime_error("valid measurements did not restore the saved target");
+  if(!controller.run() || (task->position() - target).norm() > 1e-10 || safety->rows().norm() < 1e-12)
+    throw std::runtime_error("valid measurements did not restore the saved target and rows");
+
+  controller.reset({controller.robot().q()});
+  if(safety->rows().norm() > 1e-12 || safety->bounds().norm() > 1e-12)
+    throw std::runtime_error("controller reset left active safety rows");
 
   config("constraints")[0].remove("Weight"); // Exercise hard speed rows without slack.
   config("PositionTask").add("Weight", 7.5);

@@ -63,7 +63,6 @@ private:
   int activePairs_ = 0;
   double maxSoftSlack_ = 0;
   double limitingSpeed_ = 0;
-  std::array<double, 98> pairSpeedBudget_{};
   std::array<double, 98> pairSoftSlack_{};
   // The limiting pair has the smallest speed margin. The plotted pair has
   // the smallest geometric clearance; they need not be the same pair.
