@@ -10,7 +10,7 @@ PostureTask:
   Stiffness: 1.0
 constraints:
   - type: ssmPfl
-    capacity: 98
+    Links: [joint_1, joint_2, joint_3, joint_4, joint_5, joint_6, joint_7]
     # Weight: 1 # soft QP row penalty; speed bounds can be exceeded
     StoppingTimeSeconds: 0.5
     MinDirectionalInverseMass: 1.0e-12
