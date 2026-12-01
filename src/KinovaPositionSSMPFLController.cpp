@@ -116,6 +116,7 @@ KinovaPositionSSMPFLController::KinovaPositionSSMPFLController(
   if(!std::isfinite(maxSampleAge_) || maxSampleAge_ <= 0
      || !std::isfinite(maxModelWitnessError_) || maxModelWitnessError_ <= 0)
     mc_rtc::log::error_and_throw("Invalid SSMPFL tolerance");
+  logger().addLogEntry("SMPLH_selected_point_observer_force_N", [this]() { return selectedObserverForceN_; });
 #ifdef WITH_SMPLH_CONTACT_LOGGING
   for(size_t i = 0; i < smplh_contact::regions.size(); ++i)
   {
@@ -243,6 +244,7 @@ void KinovaPositionSSMPFLController::reset(const mc_control::ControllerResetData
   fallbackReason_.clear();
   pairSoftSlack_.fill(0);
   speedPlot_ = SpeedPlotSample{};
+  selectedObserverForceN_ = std::numeric_limits<double>::quiet_NaN();
 #ifdef WITH_SMPLH_CONTACT_LOGGING
   regionNormalN_.fill(0);
   regionPeakN_.fill(0);
@@ -331,6 +333,7 @@ void KinovaPositionSSMPFLController::pauseMotion(const std::string & reason)
   maxSoftSlack_ = 0;
   pairSoftSlack_.fill(0);
   speedPlot_ = SpeedPlotSample{};
+  selectedObserverForceN_ = std::numeric_limits<double>::quiet_NaN();
 #ifdef WITH_SMPLH_CONTACT_LOGGING
   contactSelection_ = {};
   publishContactSelection();
@@ -345,12 +348,12 @@ bool KinovaPositionSSMPFLController::updateSafetyRows()
 #ifdef WITH_SMPLH_CONTACT_LOGGING
   contactSelection_ = {};
 #endif
-  safetyConstraint_->clear();
   activePairs_ = 0;
   limitingPair_ = "none";
   limitingSpeed_ = 0;
   pairSoftSlack_.fill(0);
   speedPlot_ = SpeedPlotSample{};
+  selectedObserverForceN_ = std::numeric_limits<double>::quiet_NaN();
   const auto * snapshot = distanceSnapshot();
   if(!snapshot) { pauseMotion("distance snapshot unavailable or worker error"); return false; }
   sampleAge_ = time_ - snapshot->sample_simulation_time;
@@ -430,6 +433,18 @@ bool KinovaPositionSSMPFLController::updateSafetyRows()
   const auto & closestPair = safetyConstraint_->pairs()[closestIndex];
   const auto & closest = *samples.at(closestPair);
   const auto & closestRow = rowData[closestIndex];
+  if(datastore().has("EF_Estimator::externalTorques"))
+  {
+    const Eigen::VectorXd estimated = datastore().call<Eigen::VectorXd>("EF_Estimator::externalTorques");
+    const auto & approachJacobian = closestRow.directionalJacobian;
+    const double norm2 = approachJacobian.squaredNorm();
+    if(estimated.size() == approachJacobian.size() && estimated.allFinite() && norm2 > 1e-12 && std::isfinite(norm2))
+    {
+      // External contact force acts opposite to the direction of robot approach.
+      const double force = -approachJacobian.dot(estimated) / norm2;
+      if(std::isfinite(force)) selectedObserverForceN_ = std::max(0.0, force);
+    }
+  }
   speedPlot_.pairIndex = closestIndex;
   speedPlot_.pair = closestPair.first + "/" + closestPair.second;
   speedPlot_.distance = closest.distance;

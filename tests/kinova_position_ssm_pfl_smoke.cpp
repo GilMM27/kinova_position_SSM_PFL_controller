@@ -1,11 +1,11 @@
-#include "../src/KinovaPositionSSMPFLController.h"
 #include <mc_rbdyn/RobotLoader.h>
 #include <mc_solver/TVMQPSolver.h>
 #include <mc_tvm/Robot.h>
+#include "../src/KinovaPositionSSMPFLController.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <stdexcept>
-#include <array>
 
 int main(int argc, char ** argv)
 {
@@ -25,21 +25,19 @@ int main(int argc, char ** argv)
   constraintConfig.add("Links", configuredLinks);
   auto module = mc_rbdyn::RobotLoader::get_robot_module("Kinova");
   KinovaPositionSSMPFLController controller(module, 0.001, config);
+  if(!controller.gui()->hasElement({"SSM+PFL", "Pairs", "head"}, "joint_1"))
+    throw std::runtime_error("SSM+PFL pair GUI control is missing");
   if(controller.solver().backend() != mc_solver::QPSolver::Backend::TVM)
     throw std::runtime_error("position controller did not select TVM");
-  if(!controller.robots().hasRobot("ground"))
-    throw std::runtime_error("position controller did not load ground");
+  if(!controller.robots().hasRobot("ground")) throw std::runtime_error("position controller did not load ground");
   const auto & tasks = controller.solver().tasks();
   auto * task = tasks.size() == 2 ? dynamic_cast<mc_tasks::PositionTask *>(tasks.front()) : nullptr;
   auto * posture = tasks.size() == 2 ? dynamic_cast<mc_tasks::PostureTask *>(tasks.back()) : nullptr;
-  if(!task || task->name() != "KinovaToolPosition")
-    throw std::runtime_error("unexpected position task setup");
+  if(!task || task->name() != "KinovaToolPosition") throw std::runtime_error("unexpected position task setup");
   if(!posture || posture->name() != "KinovaPreferredPosture")
     throw std::runtime_error("preferred posture task is missing");
-  if(std::abs(task->weight() - 5.0) > 1e-12)
-    throw std::runtime_error("position task default weight is not 5");
-  if(std::abs(task->stiffness() - 2.0) > 1e-12)
-    throw std::runtime_error("position task default stiffness is not 2");
+  if(std::abs(task->weight() - 5.0) > 1e-12) throw std::runtime_error("position task default weight is not 5");
+  if(std::abs(task->stiffness() - 2.0) > 1e-12) throw std::runtime_error("position task default stiffness is not 2");
   if(std::abs(posture->weight() - 0.1) > 1e-12 || std::abs(posture->stiffness() - 1.0) > 1e-12)
     throw std::runtime_error("preferred posture task default gains are incorrect");
   auto displacedPosture = controller.robot().q();
@@ -62,10 +60,9 @@ int main(int argc, char ** argv)
   snapshot.ready = true;
   snapshot.sample_simulation_time = 0.001;
   snapshot.sequence = 1;
-  const std::array<const char *, 14> regions = {{"head", "torso", "left_upper_arm", "left_forearm", "left_hand",
-                                                 "right_upper_arm", "right_forearm", "right_hand", "left_thigh",
-                                                 "left_lower_leg", "left_foot", "right_thigh", "right_lower_leg",
-                                                 "right_foot"}};
+  const std::array<const char *, 14> regions = {
+      {"head", "torso", "left_upper_arm", "left_forearm", "left_hand", "right_upper_arm", "right_forearm", "right_hand",
+       "left_thigh", "left_lower_leg", "left_foot", "right_thigh", "right_lower_leg", "right_foot"}};
   const Eigen::Vector3d witness = controller.robot().bodyPosW("bracelet_link").translation();
   for(const char * region : regions)
     for(int joint = 1; joint <= 7; ++joint)
@@ -86,7 +83,13 @@ int main(int argc, char ** argv)
   controller.datastore().make<human_robot_distance::Snapshot>(human_robot_distance::datastoreKey, snapshot);
   const Eigen::Vector3d target = task->position() + Eigen::Vector3d(0.02, 0.0, 0.0);
   task->position(target);
+  unsigned observerReads = 0;
+  controller.datastore().make_call("EF_Estimator::externalTorques", [&]() -> Eigen::VectorXd {
+    ++observerReads;
+    return Eigen::VectorXd::Zero(controller.robot().mb().nrDof());
+  });
   if(!controller.run()) throw std::runtime_error("controller failed with valid human velocity");
+  if(observerReads != 1) throw std::runtime_error("Force observer was not read without a MuJoCo contact snapshot");
   if((task->position() - target).norm() > 1e-10)
     throw std::runtime_error("valid sample unexpectedly cancelled GUI target");
 
@@ -155,8 +158,7 @@ int main(int argc, char ** argv)
   }
   snapshot.sample_simulation_time = 0.0;
   const Eigen::Vector3d heldWitness = heldController.robot().bodyPosW("bracelet_link").translation();
-  for(auto & sample : snapshot.regions)
-    sample.robot_point = {{heldWitness.x(), heldWitness.y(), heldWitness.z()}};
+  for(auto & sample : snapshot.regions) sample.robot_point = {{heldWitness.x(), heldWitness.y(), heldWitness.z()}};
   heldController.datastore().make<human_robot_distance::Snapshot>(human_robot_distance::datastoreKey, snapshot);
   auto * heldTask = dynamic_cast<mc_tasks::PositionTask *>(heldController.solver().tasks().front());
   if(!heldTask || std::abs(heldTask->weight() - 7.5) > 1e-12)

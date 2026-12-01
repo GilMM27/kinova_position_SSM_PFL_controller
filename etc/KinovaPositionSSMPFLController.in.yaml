@@ -2,6 +2,17 @@
 # Weight is optional: omit it for hard speed rows, or set a positive
 # value to penalize speed-limit slack.
 Managed: true
+ObserverPipelines:
+  - name: ContactForceEstimation
+    log: true
+    observers:
+      - type: Encoder
+        velocity: encoderVelocities
+      - type: ExternalForcesObserver
+        estimation_method: MomentumObserver
+        torque_source_type: JointTorqueMeasurement
+        use_forces_from_ft_sensors: false
+        is_active: false
 PositionTask:
   Weight: 5.0
   Stiffness: 5.0

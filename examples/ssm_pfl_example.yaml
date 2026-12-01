@@ -1,5 +1,16 @@
 # Example for KinovaPositionSSMPFLController. Tune values for the experiment.
 # These are unverified simulation values, not calibrated safety limits.
+ObserverPipelines:
+  - name: ContactForceEstimation
+    log: true
+    observers:
+      - type: Encoder
+        velocity: encoderVelocities
+      - type: ExternalForcesObserver
+        estimation_method: MomentumObserver
+        torque_source_type: JointTorqueMeasurement
+        use_forces_from_ft_sensors: false
+        is_active: false
 constraints:
   - type: ssmPfl
     Links: [joint_1, joint_2, joint_3, joint_4, joint_5, joint_6, joint_7]
