@@ -83,7 +83,13 @@ int main(int argc, char ** argv)
   controller.datastore().make<human_robot_distance::Snapshot>(human_robot_distance::datastoreKey, snapshot);
   const Eigen::Vector3d target = task->position() + Eigen::Vector3d(0.02, 0.0, 0.0);
   task->position(target);
+  unsigned observerReads = 0;
+  controller.datastore().make_call("EF_Estimator::externalTorques", [&]() -> Eigen::VectorXd {
+    ++observerReads;
+    return Eigen::VectorXd::Zero(controller.robot().mb().nrDof());
+  });
   if(!controller.run()) throw std::runtime_error("controller failed with valid human velocity");
+  if(observerReads != 1) throw std::runtime_error("Force observer was not read without a MuJoCo contact snapshot");
   if((task->position() - target).norm() > 1e-10)
     throw std::runtime_error("valid sample unexpectedly cancelled GUI target");
 

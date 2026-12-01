@@ -7,7 +7,6 @@
 #include <mc_rtc/gui/Label.h>
 #include <mc_rtc/gui/plot.h>
 #include <RBDyn/MultiBodyConfig.h>
-#include <RBDyn/Jacobian.h>
 
 #include <algorithm>
 #include <array>
@@ -297,7 +296,6 @@ void KinovaPositionSSMPFLController::updateContactForces()
         selectedMujocoForceN_ = forces.selectedMujocoForceN;
         selectedForceDifferenceN_ = forces.selectedForceDifferenceN;
         selectedContactPointDistanceM_ = forces.selectedContactPointDistanceM;
-
       }
     }
     externalTorqueFeedback_ = forces.externalTorqueFeedback;
@@ -435,21 +433,16 @@ bool KinovaPositionSSMPFLController::updateSafetyRows()
   const auto & closestPair = safetyConstraint_->pairs()[closestIndex];
   const auto & closest = *samples.at(closestPair);
   const auto & closestRow = rowData[closestIndex];
-  selectedObserverForceN_ = std::numeric_limits<double>::quiet_NaN();
   if(datastore().has("EF_Estimator::externalTorques"))
   {
     const Eigen::VectorXd estimated = datastore().call<Eigen::VectorXd>("EF_Estimator::externalTorques");
-    const auto & mb = robot().mb();
-    if(estimated.size() == mb.nrDof() && estimated.allFinite())
+    const auto & approachJacobian = closestRow.directionalJacobian;
+    const double norm2 = approachJacobian.squaredNorm();
+    if(estimated.size() == approachJacobian.size() && estimated.allFinite() && norm2 > 1e-12 && std::isfinite(norm2))
     {
-      const auto & measurement = measurements[closestIndex];
-      rbd::Jacobian jacobian(mb, measurement.robotBody, measurement.robotPointBodyLocal);
-      Eigen::MatrixXd full(6, mb.nrDof());
-      jacobian.fullJacobian(mb, jacobian.jacobian(mb, robot().mbc()), full);
-      const Eigen::RowVectorXd normalJacobian = -measurement.normal.transpose() * full.bottomRows(3);
-      const double norm2 = normalJacobian.squaredNorm();
-      if(norm2 > 1e-12 && std::isfinite(norm2) && normalJacobian.allFinite())
-        selectedObserverForceN_ = std::max(0.0, normalJacobian.dot(estimated) / norm2);
+      // External contact force acts opposite to the direction of robot approach.
+      const double force = -approachJacobian.dot(estimated) / norm2;
+      if(std::isfinite(force)) selectedObserverForceN_ = std::max(0.0, force);
     }
   }
   speedPlot_.pairIndex = closestIndex;
