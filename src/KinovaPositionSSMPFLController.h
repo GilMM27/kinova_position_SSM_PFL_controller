@@ -14,6 +14,7 @@
 
 #include <array>
 #include <memory>
+#include <limits>
 #include <string>
 
 /** GUI-controlled tool XYZ task with pointwise, soft SSM+PFL speed rows. */
@@ -46,7 +47,6 @@ private:
   double externalJointTorqueNormNm_ = 0;
   smplh_contact::Selection contactSelection_;
   double selectedTorqueForceN_ = 0;
-  double selectedObserverForceN_ = 0;
   double selectedMujocoForceN_ = 0;
   double selectedForceDifferenceN_ = 0;
   double selectedContactPointDistanceM_ = 0;
@@ -55,6 +55,7 @@ private:
   void updateContactForces();
   void publishContactSelection();
 #endif
+  double selectedObserverForceN_ = std::numeric_limits<double>::quiet_NaN();
   bool fallback_ = false;
   bool solverSuccess_ = true;
   double time_ = 0;

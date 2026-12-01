@@ -19,6 +19,10 @@ int main(int argc, char ** argv)
     throw std::runtime_error("example position stiffness is not 2");
   config("PositionTask").remove("Weight"); // Exercise the controller default separately.
   config("PositionTask").remove("Stiffness");
+  auto constraintConfig = config("constraints")[0];
+  std::vector<std::string> configuredLinks = constraintConfig("Links");
+  std::reverse(configuredLinks.begin(), configuredLinks.end());
+  constraintConfig.add("Links", configuredLinks);
   auto module = mc_rbdyn::RobotLoader::get_robot_module("Kinova");
   KinovaPositionSSMPFLController controller(module, 0.001, config);
   if(!controller.gui()->hasElement({"SSM+PFL", "Pairs", "head"}, "joint_1"))
@@ -88,6 +92,8 @@ int main(int argc, char ** argv)
     if(auto * candidate = dynamic_cast<mc_solver::SSMPFLConstraint *>(constraint)) safety = candidate;
   if(!safety || safety->rows().norm() < 1e-12) throw std::runtime_error("valid snapshot did not install SSM+PFL rows");
   const auto & pairKeys = safety->pairs();
+  if(pairKeys.front().second != configuredLinks.front())
+    throw std::runtime_error("constraint did not use the configured link order");
   const auto pairIt = std::find(pairKeys.begin(), pairKeys.end(),
                                 std::make_pair(snapshot.regions.front().region, snapshot.regions.front().link));
   if(pairIt == pairKeys.end()) throw std::runtime_error("first snapshot pair was not configured");

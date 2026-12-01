@@ -117,6 +117,7 @@ KinovaPositionSSMPFLController::KinovaPositionSSMPFLController(
   if(!std::isfinite(maxSampleAge_) || maxSampleAge_ <= 0
      || !std::isfinite(maxModelWitnessError_) || maxModelWitnessError_ <= 0)
     mc_rtc::log::error_and_throw("Invalid SSMPFL tolerance");
+  logger().addLogEntry("SMPLH_selected_point_observer_force_N", [this]() { return selectedObserverForceN_; });
 #ifdef WITH_SMPLH_CONTACT_LOGGING
   for(size_t i = 0; i < smplh_contact::regions.size(); ++i)
   {
@@ -129,7 +130,6 @@ KinovaPositionSSMPFLController::KinovaPositionSSMPFLController(
     logger().addLogEntry(prefix + "peak_exceeded", [this, i]() { return regionPeakN_[i] > regionLimitN_[i]; });
   }
   logger().addLogEntry("SMPLH_selected_point_torque_force_N", [this]() { return selectedTorqueForceN_; });
-  logger().addLogEntry("SMPLH_selected_point_observer_force_N", [this]() { return selectedObserverForceN_; });
   logger().addLogEntry("SMPLH_selected_point_mujoco_force_N", [this]() { return selectedMujocoForceN_; });
   logger().addLogEntry("SMPLH_selected_point_force_difference_N", [this]() { return selectedForceDifferenceN_; });
   logger().addLogEntry("SMPLH_selected_point_force_valid", [this]() { return selectedPointForceValid_; });
@@ -201,7 +201,6 @@ KinovaPositionSSMPFLController::KinovaPositionSSMPFLController(
     return speedPlot_.valid ? speedPlot_.predicted - speedPlot_.humanApproach
                             : std::numeric_limits<double>::quiet_NaN();
   });
-
 }
 
 KinovaPositionSSMPFLController::~KinovaPositionSSMPFLController() = default;
@@ -246,6 +245,7 @@ void KinovaPositionSSMPFLController::reset(const mc_control::ControllerResetData
   fallbackReason_.clear();
   pairSoftSlack_.fill(0);
   speedPlot_ = SpeedPlotSample{};
+  selectedObserverForceN_ = std::numeric_limits<double>::quiet_NaN();
 #ifdef WITH_SMPLH_CONTACT_LOGGING
   regionNormalN_.fill(0);
   regionPeakN_.fill(0);
@@ -259,7 +259,6 @@ void KinovaPositionSSMPFLController::reset(const mc_control::ControllerResetData
   selectedForceRegion_ = -1;
   selectedTorqueForceN_ = selectedMujocoForceN_ = selectedForceDifferenceN_ = selectedContactPointDistanceM_
       = std::numeric_limits<double>::quiet_NaN();
-  selectedObserverForceN_ = std::numeric_limits<double>::quiet_NaN();
   publishContactSelection();
 #endif
 }
@@ -281,7 +280,6 @@ void KinovaPositionSSMPFLController::updateContactForces()
   selectedForceRegion_ = -1;
   selectedTorqueForceN_ = selectedMujocoForceN_ = selectedForceDifferenceN_ = selectedContactPointDistanceM_
       = std::numeric_limits<double>::quiet_NaN();
-  selectedObserverForceN_ = std::numeric_limits<double>::quiet_NaN();
   forceSampleAvailable_ = false;
   if(datastore().has(smplh_contact::datastoreKey))
   {
@@ -299,28 +297,7 @@ void KinovaPositionSSMPFLController::updateContactForces()
         selectedMujocoForceN_ = forces.selectedMujocoForceN;
         selectedForceDifferenceN_ = forces.selectedForceDifferenceN;
         selectedContactPointDistanceM_ = forces.selectedContactPointDistanceM;
-        if(contactSelection_.valid && contactSelection_.region == forces.selectedRegion
-           && datastore().has("EF_Estimator::externalTorques"))
-        {
-          const Eigen::VectorXd estimated = datastore().call<Eigen::VectorXd>("EF_Estimator::externalTorques");
-          const auto & mb = robot().mb();
-          if(estimated.size() == mb.nrDof() && estimated.allFinite())
-          {
-            const Eigen::Vector3d worldPoint(contactSelection_.position[0], contactSelection_.position[1],
-                                             contactSelection_.position[2]);
-            const Eigen::Vector3d normal(contactSelection_.normal[0], contactSelection_.normal[1],
-                                         contactSelection_.normal[2]);
-            const auto & pose = robot().bodyPosW(contactSelection_.robotBody);
-            const Eigen::Vector3d localPoint = pose.rotation() * (worldPoint - pose.translation());
-            rbd::Jacobian jacobian(mb, contactSelection_.robotBody, localPoint);
-            Eigen::MatrixXd full(6, mb.nrDof());
-            jacobian.fullJacobian(mb, jacobian.jacobian(mb, robot().mbc()), full);
-            const Eigen::RowVectorXd contactNormalJacobian = -normal.transpose() * full.bottomRows(3);
-            const double norm2 = contactNormalJacobian.squaredNorm();
-            if(norm2 > 1e-12 && std::isfinite(norm2) && contactNormalJacobian.allFinite())
-              selectedObserverForceN_ = std::max(0.0, contactNormalJacobian.dot(estimated) / norm2);
-          }
-        }
+
       }
     }
     externalTorqueFeedback_ = forces.externalTorqueFeedback;
@@ -358,6 +335,7 @@ void KinovaPositionSSMPFLController::pauseMotion(const std::string & reason)
   maxSoftSlack_ = 0;
   pairSoftSlack_.fill(0);
   speedPlot_ = SpeedPlotSample{};
+  selectedObserverForceN_ = std::numeric_limits<double>::quiet_NaN();
 #ifdef WITH_SMPLH_CONTACT_LOGGING
   contactSelection_ = {};
   publishContactSelection();
@@ -377,6 +355,7 @@ bool KinovaPositionSSMPFLController::updateSafetyRows()
   limitingSpeed_ = 0;
   pairSoftSlack_.fill(0);
   speedPlot_ = SpeedPlotSample{};
+  selectedObserverForceN_ = std::numeric_limits<double>::quiet_NaN();
   const auto * snapshot = distanceSnapshot();
   if(!snapshot) { pauseMotion("distance snapshot unavailable or worker error"); return false; }
   sampleAge_ = time_ - snapshot->sample_simulation_time;
@@ -456,6 +435,23 @@ bool KinovaPositionSSMPFLController::updateSafetyRows()
   const auto & closestPair = safetyConstraint_->pairs()[closestIndex];
   const auto & closest = *samples.at(closestPair);
   const auto & closestRow = rowData[closestIndex];
+  selectedObserverForceN_ = std::numeric_limits<double>::quiet_NaN();
+  if(datastore().has("EF_Estimator::externalTorques"))
+  {
+    const Eigen::VectorXd estimated = datastore().call<Eigen::VectorXd>("EF_Estimator::externalTorques");
+    const auto & mb = robot().mb();
+    if(estimated.size() == mb.nrDof() && estimated.allFinite())
+    {
+      const auto & measurement = measurements[closestIndex];
+      rbd::Jacobian jacobian(mb, measurement.robotBody, measurement.robotPointBodyLocal);
+      Eigen::MatrixXd full(6, mb.nrDof());
+      jacobian.fullJacobian(mb, jacobian.jacobian(mb, robot().mbc()), full);
+      const Eigen::RowVectorXd normalJacobian = -measurement.normal.transpose() * full.bottomRows(3);
+      const double norm2 = normalJacobian.squaredNorm();
+      if(norm2 > 1e-12 && std::isfinite(norm2) && normalJacobian.allFinite())
+        selectedObserverForceN_ = std::max(0.0, normalJacobian.dot(estimated) / norm2);
+    }
+  }
   speedPlot_.pairIndex = closestIndex;
   speedPlot_.pair = closestPair.first + "/" + closestPair.second;
   speedPlot_.distance = closest.distance;
