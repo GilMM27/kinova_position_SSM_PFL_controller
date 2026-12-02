@@ -6,7 +6,7 @@ if(WITH_SMPLH_CONTACT_LOGGING)
   target_compile_definitions(${PROJECT_NAME} PUBLIC WITH_SMPLH_CONTACT_LOGGING)
   target_include_directories(${PROJECT_NAME} PRIVATE ${SMPLH_CONTACT_INCLUDE_DIR})
 endif()
-target_link_libraries(${PROJECT_NAME} PUBLIC mc_rtc::mc_control_fsm human_robot_distance_api::human_robot_distance_api)
+target_link_libraries(${PROJECT_NAME} PUBLIC mc_rtc::mc_control_fsm)
 set_target_properties(${PROJECT_NAME} PROPERTIES
   COMPILE_FLAGS "-DKinovaPositionSSMPFLController_EXPORTS")
 install(TARGETS ${PROJECT_NAME}

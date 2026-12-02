@@ -4,7 +4,6 @@
 
 #include <mc_control/mc_controller.h>
 #include <mc_control/fsm/Controller.h>
-#include <human_robot_distance_api/DistanceSnapshot.h>
 #include <mc_tasks/PositionTask.h>
 #include <mc_tasks/PostureTask.h>
 #include <mc_solver/SSMPFLConstraint.h>
@@ -12,11 +11,13 @@
 #  include <mc_mujoco/SmplhContactForces.h>
 #endif
 
+
 #include <array>
+#include <map>
 #include <memory>
 #include <string>
 
-/** GUI-controlled tool XYZ task with pointwise, soft SSM+PFL speed rows. */
+/** GUI-controlled tool XYZ task with pointwise, hard SSM+PFL speed rows. */
 struct KinovaPositionSSMPFLController_DLLAPI KinovaPositionSSMPFLController : public mc_control::fsm::Controller
 {
   KinovaPositionSSMPFLController(mc_rbdyn::RobotModulePtr rm, double dt,
@@ -27,8 +28,8 @@ struct KinovaPositionSSMPFLController_DLLAPI KinovaPositionSSMPFLController : pu
   bool run() override;
 
 private:
-  const human_robot_distance::Snapshot * distanceSnapshot() const;
   bool updateSafetyRows();
+  double convexQuerySeconds_ = 0.;
   void pauseMotion(const std::string & reason);
   void addSpeedPlot();
 
@@ -59,12 +60,8 @@ private:
   bool solverSuccess_ = true;
   double time_ = 0;
   double sampleAge_ = 0;
-  double maxSampleAge_ = 0.1;
-  double maxModelWitnessError_ = 0.1;
   int activePairs_ = 0;
-  double maxSoftSlack_ = 0;
   double limitingSpeed_ = 0;
-  std::array<double, 98> pairSoftSlack_{};
   // The limiting pair has the smallest speed margin. The plotted pair has
   // the smallest geometric clearance; they need not be the same pair.
   std::string limitingPair_ = "none";
@@ -73,7 +70,6 @@ private:
   {
     // Invalid samples plot as gaps instead of retaining an old pair's values.
     bool valid = false;
-    size_t pairIndex = 0;
     std::string pair = "none";
     double distance = 0;
     double current = 0;
