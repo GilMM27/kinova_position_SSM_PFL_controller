@@ -145,7 +145,6 @@ int main(int argc, char ** argv)
   if(safety->rows().norm() > 1e-12 || safety->bounds().norm() > 1e-12)
     throw std::runtime_error("controller reset left active safety rows");
 
-  config("constraints")[0].remove("Weight"); // Exercise hard speed rows without slack.
   config("PositionTask").add("Weight", 7.5);
   config("PositionTask").add("Stiffness", 5.0);
   KinovaPositionSSMPFLController heldController(module, 0.001, config);

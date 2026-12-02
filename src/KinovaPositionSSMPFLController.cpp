@@ -1,4 +1,7 @@
 #include "KinovaPositionSSMPFLController.h"
+
+#include <mc_rbdyn/SCHAddon.h>
+#include <chrono>
 #ifdef WITH_SMPLH_CONTACT_LOGGING
 #  include <mc_mujoco/SmplhContactForces.h>
 #endif
@@ -112,6 +115,7 @@ KinovaPositionSSMPFLController::KinovaPositionSSMPFLController(
   if(!config.has("SSMPFL")) mc_rtc::log::error_and_throw("Missing SSMPFL input configuration");
   const auto safety = config("SSMPFL");
   safety("MaxSampleAgeSeconds", maxSampleAge_);
+  if(safety.has("HumanRobot")) { configureConvexDistances(safety("HumanRobot")); }
   safety("MaxModelWitnessErrorM", maxModelWitnessError_);
   if(!std::isfinite(maxSampleAge_) || maxSampleAge_ <= 0
      || !std::isfinite(maxModelWitnessError_) || maxModelWitnessError_ <= 0)
@@ -160,23 +164,15 @@ KinovaPositionSSMPFLController::KinovaPositionSSMPFLController(
                     mc_rtc::gui::Label("Closest clearance (m)", [this]() {
                       return speedPlot_.valid ? std::to_string(speedPlot_.distance) : std::string("unavailable");
                     }),
-                    mc_rtc::gui::Label("Closest pair soft slack (m/s)", [this]() {
-                      return speedPlot_.valid ? std::to_string(pairSoftSlack_[speedPlot_.pairIndex])
-                                              : std::string("unavailable");
-                    }),
                     mc_rtc::gui::Label("Limiting robot speed allowance (m/s)", [this]() {
                       return limitingPair_ == "none" ? std::string("unavailable")
                                                       : std::to_string(limitingSpeed_);
-                    }),
-                    mc_rtc::gui::Label("Maximum soft slack (m/s)", [this]() {
-                      return std::to_string(maxSoftSlack_);
                     }),
                     mc_rtc::gui::Label("Sample age (s)", [this]() { return std::to_string(sampleAge_); }));
   addSpeedPlot();
   logger().addLogEntry("SSMPFL_active_pairs", [this]() { return activePairs_; });
   logger().addLogEntry("SSMPFL_fallback", [this]() { return fallback_; });
   logger().addLogEntry("SSMPFL_solver_success", [this]() { return solverSuccess_; });
-  logger().addLogEntry("SSMPFL_max_soft_slack_mps", [this]() { return maxSoftSlack_; });
   logger().addLogEntry("SSMPFL_sample_age_seconds", [this]() { return sampleAge_; });
   logger().addLogEntry("SSMPFL_limiting_pair", [this]() { return limitingPair_; });
   logger().addLogEntry("SSMPFL_fallback_reason", [this]() { return fallbackReason_; });
@@ -238,11 +234,9 @@ void KinovaPositionSSMPFLController::reset(const mc_control::ControllerResetData
   fallback_ = false;
   solverSuccess_ = true;
   activePairs_ = 0;
-  maxSoftSlack_ = 0;
   limitingSpeed_ = 0;
   limitingPair_ = "none";
   fallbackReason_.clear();
-  pairSoftSlack_.fill(0);
   speedPlot_ = SpeedPlotSample{};
   selectedObserverForceN_ = std::numeric_limits<double>::quiet_NaN();
 #ifdef WITH_SMPLH_CONTACT_LOGGING
@@ -307,6 +301,137 @@ void KinovaPositionSSMPFLController::updateContactForces()
 }
 #endif
 
+void KinovaPositionSSMPFLController::configureConvexDistances(const std::string & humanName)
+{
+  const auto & human = robots().robot(humanName);
+  humanName_ = humanName;
+  const auto & kinova = robot();
+  std::map<std::string, std::vector<std::string>> linkGeometry;
+  const auto & mb = kinova.mb();
+  for(const auto & [name, convex] : kinova.convexes())
+  {
+    int body = kinova.bodyIndexByName(convex.first);
+    while(body >= 0)
+    {
+      const auto & joint = mb.joint(body);
+      if(std::find(links.begin(), links.end(), joint.name()) != links.end())
+      {
+        linkGeometry[joint.name()].push_back(name);
+        break;
+      }
+      if(joint.dof() != 0) { break; }
+      body = mb.parent(body);
+    }
+  }
+  for(const auto & pair : safetyConstraint_->pairs())
+  {
+    const auto & [region, link] = pair;
+    const auto & humanConvex = human.convex(region);
+    if(linkGeometry[link].empty())
+      mc_rtc::log::error_and_throw("No Kinova collision convex for {}", link);
+    for(const auto & name : linkGeometry[link])
+    {
+      convexPairs_[pair].push_back({name, std::make_unique<sch::CD_Pair>(
+          kinova.convex(name).second.get(), humanConvex.second.get())});
+    }
+  }
+  convexSnapshot_.regions.reserve(convexPairs_.size());
+  logger().addLogEntry("SSMPFL_convex_query_seconds", [this]() { return convexQuerySeconds_; });
+}
+
+KinovaPositionSSMPFLController::ConvexMeasurement KinovaPositionSSMPFLController::measureConvexDistances()
+{
+  const auto start = std::chrono::steady_clock::now();
+  convexSnapshot_.error.clear();
+  convexSnapshot_.regions.clear();
+  convexQuerySeconds_ = 0.;
+  const auto key = "SMPLHTracking::" + humanName_;
+  if(!datastore().has(key))
+  {
+    convexSnapshot_.error = "tracking status unavailable";
+    return ConvexMeasurement::Unavailable;
+  }
+  const auto & tracking = datastore().get<mc_rtc::Configuration>(key);
+  const double age = tracking("age", -1.);
+  if(!tracking("acquired", false)) { return ConvexMeasurement::NoHuman; }
+  if(!std::isfinite(age) || age < 0.)
+  {
+    convexSnapshot_.error = "invalid human pose age";
+    return ConvexMeasurement::Unavailable;
+  }
+  if(age > maxSampleAge_) { return ConvexMeasurement::NoHuman; }
+  const bool useHumanVelocity = tracking("fresh", false) && tracking("velocityValid", false);
+  const auto & human = robots().robot(humanName_);
+  const auto & kinova = robot();
+  auto updateConvexes = [](const mc_rbdyn::Robot & r)
+  {
+    for(const auto & [name, convex] : r.convexes())
+      sch::mc_rbdyn::transform(*convex.second, r.collisionTransform(name) * r.bodyPosW(convex.first));
+  };
+  updateConvexes(kinova);
+  updateConvexes(human);
+  auto array = [](const Eigen::Vector3d & v) -> std::array<double, 3> { return {v.x(), v.y(), v.z()}; };
+  auto localPoint = [](const mc_rbdyn::Robot & r, const std::string & body, const Eigen::Vector3d & point)
+  {
+    return (sva::PTransformd(point) * r.bodyPosW(body).inv()).translation().eval();
+  };
+  for(const auto & [pair, candidates] : convexPairs_)
+  {
+    const auto & [region, link] = pair;
+    auto & sample = convexSnapshot_.regions.emplace_back();
+    sample.region = region;
+    sample.link = link;
+    sample.distance = std::numeric_limits<double>::infinity();
+    Eigen::Vector3d robotPoint, humanPoint;
+    for(const auto & candidate : candidates)
+    {
+      Eigen::Vector3d rp, hp;
+      const double signedSquared = sch::mc_rbdyn::distance(*candidate.query, rp, hp);
+      if(!std::isfinite(signedSquared) || !rp.allFinite() || !hp.allFinite())
+      {
+        convexSnapshot_.error = "invalid SCH witness at " + region + "/" + link;
+        return ConvexMeasurement::Unavailable;
+      }
+      const double distance = std::copysign(std::sqrt(std::abs(signedSquared)), signedSquared);
+      if(distance < sample.distance)
+      {
+        sample.distance = distance;
+        sample.robot_geometry = candidate.robotGeometry;
+        robotPoint = rp;
+        humanPoint = hp;
+      }
+    }
+    if(sample.distance <= 0. || (robotPoint - humanPoint).norm() < 1e-9)
+    {
+      convexSnapshot_.error = "convex contact or overlap at " + region + "/" + link;
+      return ConvexMeasurement::Unavailable;
+    }
+    sample.robot_body = kinova.convex(sample.robot_geometry).first;
+    sample.human_point = array(humanPoint);
+    sample.robot_point = array(robotPoint);
+    sample.direction = array((robotPoint - humanPoint) / sample.distance);
+    sample.robot_point_body_local = array(localPoint(kinova, sample.robot_body, robotPoint));
+    Eigen::Vector3d humanVelocity = Eigen::Vector3d::Zero();
+    if(useHumanVelocity)
+    {
+      const auto & humanBody = human.convex(region).first;
+      rbd::Jacobian humanJac(human.mb(), humanBody, localPoint(human, humanBody, humanPoint));
+      humanVelocity = humanJac.velocity(human.mb(), human.mbc()).linear();
+    }
+    rbd::Jacobian robotJac(kinova.mb(), sample.robot_body, localPoint(kinova, sample.robot_body, robotPoint));
+    const auto robotVelocity = robotJac.velocity(kinova.mb(), kinova.mbc()).linear().eval();
+    sample.human_velocity = array(humanVelocity);
+    sample.robot_velocity = array(robotVelocity);
+    sample.human_velocity_valid = humanVelocity.allFinite();
+    sample.robot_velocity_valid = robotVelocity.allFinite();
+    sample.closest_points_valid = true;
+    sample.direction_valid = true;
+  }
+  convexSnapshot_.sample_simulation_time = time_ - age;
+  convexQuerySeconds_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  return ConvexMeasurement::Ready;
+}
+
 const human_robot_distance::Snapshot * KinovaPositionSSMPFLController::distanceSnapshot() const
 {
   static const std::string key = human_robot_distance::datastoreKey;
@@ -330,8 +455,6 @@ void KinovaPositionSSMPFLController::pauseMotion(const std::string & reason)
   activePairs_ = 0;
   limitingPair_ = "none";
   limitingSpeed_ = 0;
-  maxSoftSlack_ = 0;
-  pairSoftSlack_.fill(0);
   speedPlot_ = SpeedPlotSample{};
   selectedObserverForceN_ = std::numeric_limits<double>::quiet_NaN();
 #ifdef WITH_SMPLH_CONTACT_LOGGING
@@ -351,10 +474,31 @@ bool KinovaPositionSSMPFLController::updateSafetyRows()
   activePairs_ = 0;
   limitingPair_ = "none";
   limitingSpeed_ = 0;
-  pairSoftSlack_.fill(0);
   speedPlot_ = SpeedPlotSample{};
+#ifdef WITH_SMPLH_CONTACT_LOGGING
   selectedObserverForceN_ = std::numeric_limits<double>::quiet_NaN();
-  const auto * snapshot = distanceSnapshot();
+#endif
+  if(!humanName_.empty())
+  {
+    const auto measurement = measureConvexDistances();
+    if(measurement == ConvexMeasurement::NoHuman)
+    {
+      safetyConstraint_->clear();
+      fallback_ = false;
+      fallbackReason_.clear();
+      sampleAge_ = std::numeric_limits<double>::quiet_NaN();
+#ifdef WITH_SMPLH_CONTACT_LOGGING
+      publishContactSelection();
+#endif
+      return true;
+    }
+    if(measurement == ConvexMeasurement::Unavailable)
+    {
+      pauseMotion(convexSnapshot_.error);
+      return false;
+    }
+  }
+  const auto * snapshot = humanName_.empty() ? distanceSnapshot() : &convexSnapshot_;
   if(!snapshot) { pauseMotion("distance snapshot unavailable or worker error"); return false; }
   sampleAge_ = time_ - snapshot->sample_simulation_time;
   if(!std::isfinite(sampleAge_) || sampleAge_ < -solver().dt() || sampleAge_ > maxSampleAge_)
@@ -445,7 +589,6 @@ bool KinovaPositionSSMPFLController::updateSafetyRows()
       if(std::isfinite(force)) selectedObserverForceN_ = std::max(0.0, force);
     }
   }
-  speedPlot_.pairIndex = closestIndex;
   speedPlot_.pair = closestPair.first + "/" + closestPair.second;
   speedPlot_.distance = closest.distance;
   speedPlot_.current = closestRow.robotApproach;
@@ -492,9 +635,9 @@ bool KinovaPositionSSMPFLController::run()
   // The robot command changes only after a QP with current safety rows succeeds.
   mc_control::fsm::Controller::run(mc_solver::FeedbackType::SkipQP);
   time_ += solver().dt();
-  const bool measurementsValid = updateSafetyRows();
+  const bool canSolve = updateSafetyRows();
   updateContacts();
-  if(!measurementsValid) { solverSuccess_ = false; return true; }
+  if(!canSolve) { solverSuccess_ = false; return true; }
   solverSuccess_ = solver().run(mc_solver::FeedbackType::None);
   if(!solverSuccess_)
   {
@@ -504,14 +647,8 @@ bool KinovaPositionSSMPFLController::run()
     speedPlot_.predicted = std::numeric_limits<double>::quiet_NaN();
     return true;
   }
-  maxSoftSlack_ = 0;
-  if(!fallback_)
+  if(speedPlot_.valid)
   {
-    for(int i = 0; i < static_cast<int>(safetyConstraint_->pairs().size()); ++i)
-    {
-      pairSoftSlack_[i] = safetyConstraint_->softSlack(i);
-      maxSoftSlack_ = std::max(maxSoftSlack_, pairSoftSlack_[i]);
-    }
     // Predict the plotted point's next approach speed from the QP acceleration.
     const Eigen::VectorXd acceleration = rbd::dofToVector(robot().mb(), robot().alphaD());
     speedPlot_.predicted = speedPlot_.current + solver().dt()
