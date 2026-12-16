@@ -12,8 +12,6 @@
 #  include <mc_mujoco/SmplhContactForces.h>
 #endif
 
-#include <sch/CD/CD_Pair.h>
-
 #include <array>
 #include <map>
 #include <memory>
@@ -42,13 +40,7 @@ private:
   ConvexMeasurement measureConvexDistances();
   bool updateSafetyRows();
 
-  struct ConvexPair
-  {
-    std::string robotGeometry;
-    std::unique_ptr<sch::CD_Pair> query;
-  };
   std::string humanName_;
-  std::map<std::pair<std::string, std::string>, std::vector<ConvexPair>> convexPairs_;
   human_robot_distance::Snapshot convexSnapshot_;
   double convexQuerySeconds_ = 0.;
   void pauseMotion(const std::string & reason);

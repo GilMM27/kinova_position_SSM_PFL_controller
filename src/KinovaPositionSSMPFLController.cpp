@@ -1,6 +1,5 @@
 #include "KinovaPositionSSMPFLController.h"
 
-#include <mc_rbdyn/SCHAddon.h>
 #include <chrono>
 #ifdef WITH_SMPLH_CONTACT_LOGGING
 #  include <mc_mujoco/SmplhContactForces.h>
@@ -303,39 +302,9 @@ void KinovaPositionSSMPFLController::updateContactForces()
 
 void KinovaPositionSSMPFLController::configureConvexDistances(const std::string & humanName)
 {
-  const auto & human = robots().robot(humanName);
+  safetyConstraint_->configureConvexPairs(robots().robot(humanName));
   humanName_ = humanName;
-  const auto & kinova = robot();
-  std::map<std::string, std::vector<std::string>> linkGeometry;
-  const auto & mb = kinova.mb();
-  for(const auto & [name, convex] : kinova.convexes())
-  {
-    int body = kinova.bodyIndexByName(convex.first);
-    while(body >= 0)
-    {
-      const auto & joint = mb.joint(body);
-      if(std::find(links.begin(), links.end(), joint.name()) != links.end())
-      {
-        linkGeometry[joint.name()].push_back(name);
-        break;
-      }
-      if(joint.dof() != 0) { break; }
-      body = mb.parent(body);
-    }
-  }
-  for(const auto & pair : safetyConstraint_->pairs())
-  {
-    const auto & [region, link] = pair;
-    const auto & humanConvex = human.convex(region);
-    if(linkGeometry[link].empty())
-      mc_rtc::log::error_and_throw("No Kinova collision convex for {}", link);
-    for(const auto & name : linkGeometry[link])
-    {
-      convexPairs_[pair].push_back({name, std::make_unique<sch::CD_Pair>(
-          kinova.convex(name).second.get(), humanConvex.second.get())});
-    }
-  }
-  convexSnapshot_.regions.reserve(convexPairs_.size());
+  convexSnapshot_.regions.reserve(safetyConstraint_->pairs().size());
   logger().addLogEntry("SSMPFL_convex_query_seconds", [this]() { return convexQuerySeconds_; });
 }
 
@@ -361,71 +330,33 @@ KinovaPositionSSMPFLController::ConvexMeasurement KinovaPositionSSMPFLController
   }
   if(age > maxSampleAge_) { return ConvexMeasurement::NoHuman; }
   const bool useHumanVelocity = tracking("fresh", false) && tracking("velocityValid", false);
-  const auto & human = robots().robot(humanName_);
-  const auto & kinova = robot();
-  auto updateConvexes = [](const mc_rbdyn::Robot & r)
+  const auto array = [](const Eigen::Vector3d & v) -> std::array<double, 3> { return {v.x(), v.y(), v.z()}; };
+  try
   {
-    for(const auto & [name, convex] : r.convexes())
-      sch::mc_rbdyn::transform(*convex.second, r.collisionTransform(name) * r.bodyPosW(convex.first));
-  };
-  updateConvexes(kinova);
-  updateConvexes(human);
-  auto array = [](const Eigen::Vector3d & v) -> std::array<double, 3> { return {v.x(), v.y(), v.z()}; };
-  auto localPoint = [](const mc_rbdyn::Robot & r, const std::string & body, const Eigen::Vector3d & point)
+    for(const auto & result : safetyConstraint_->measureConvexPairs(useHumanVelocity))
+    {
+      const auto & measurement = result.measurement;
+      auto & sample = convexSnapshot_.regions.emplace_back();
+      sample.region = measurement.region;
+      sample.link = measurement.link;
+      sample.distance = measurement.distance;
+      sample.robot_body = measurement.robotBody;
+      sample.human_point = array(measurement.humanPointWorld);
+      sample.robot_point = array(measurement.robotPointWorld);
+      sample.direction = array(-measurement.normal);
+      sample.robot_point_body_local = array(measurement.robotPointBodyLocal);
+      sample.human_velocity = array(measurement.humanVelocity);
+      sample.robot_velocity = array(result.robotVelocity);
+      sample.human_velocity_valid = measurement.humanVelocity.allFinite();
+      sample.robot_velocity_valid = result.robotVelocity.allFinite();
+      sample.closest_points_valid = measurement.witnessesValid;
+      sample.direction_valid = measurement.normal.allFinite();
+    }
+  }
+  catch(const std::exception & e)
   {
-    return (sva::PTransformd(point) * r.bodyPosW(body).inv()).translation().eval();
-  };
-  for(const auto & [pair, candidates] : convexPairs_)
-  {
-    const auto & [region, link] = pair;
-    auto & sample = convexSnapshot_.regions.emplace_back();
-    sample.region = region;
-    sample.link = link;
-    sample.distance = std::numeric_limits<double>::infinity();
-    Eigen::Vector3d robotPoint, humanPoint;
-    for(const auto & candidate : candidates)
-    {
-      Eigen::Vector3d rp, hp;
-      const double signedSquared = sch::mc_rbdyn::distance(*candidate.query, rp, hp);
-      if(!std::isfinite(signedSquared) || !rp.allFinite() || !hp.allFinite())
-      {
-        convexSnapshot_.error = "invalid SCH witness at " + region + "/" + link;
-        return ConvexMeasurement::Unavailable;
-      }
-      const double distance = std::copysign(std::sqrt(std::abs(signedSquared)), signedSquared);
-      if(distance < sample.distance)
-      {
-        sample.distance = distance;
-        sample.robot_geometry = candidate.robotGeometry;
-        robotPoint = rp;
-        humanPoint = hp;
-      }
-    }
-    if(sample.distance <= 0. || (robotPoint - humanPoint).norm() < 1e-9)
-    {
-      convexSnapshot_.error = "convex contact or overlap at " + region + "/" + link;
-      return ConvexMeasurement::Unavailable;
-    }
-    sample.robot_body = kinova.convex(sample.robot_geometry).first;
-    sample.human_point = array(humanPoint);
-    sample.robot_point = array(robotPoint);
-    sample.direction = array((robotPoint - humanPoint) / sample.distance);
-    sample.robot_point_body_local = array(localPoint(kinova, sample.robot_body, robotPoint));
-    Eigen::Vector3d humanVelocity = Eigen::Vector3d::Zero();
-    if(useHumanVelocity)
-    {
-      const auto & humanBody = human.convex(region).first;
-      rbd::Jacobian humanJac(human.mb(), humanBody, localPoint(human, humanBody, humanPoint));
-      humanVelocity = humanJac.velocity(human.mb(), human.mbc()).linear();
-    }
-    rbd::Jacobian robotJac(kinova.mb(), sample.robot_body, localPoint(kinova, sample.robot_body, robotPoint));
-    const auto robotVelocity = robotJac.velocity(kinova.mb(), kinova.mbc()).linear().eval();
-    sample.human_velocity = array(humanVelocity);
-    sample.robot_velocity = array(robotVelocity);
-    sample.human_velocity_valid = humanVelocity.allFinite();
-    sample.robot_velocity_valid = robotVelocity.allFinite();
-    sample.closest_points_valid = true;
-    sample.direction_valid = true;
+    convexSnapshot_.error = e.what();
+    return ConvexMeasurement::Unavailable;
   }
   convexSnapshot_.sample_simulation_time = time_ - age;
   convexQuerySeconds_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
