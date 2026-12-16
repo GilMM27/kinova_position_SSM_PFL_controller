@@ -5,6 +5,7 @@
     [
       "SMPLH_selected_point_mujoco_force_N",
       "SMPLH_selected_point_torque_force_N",
+      "SMPLH_selected_point_observer_force_N",
       "SMPLH_selected_point_ForceMaxN"
     ],
     [],
@@ -18,6 +19,7 @@
     {
       "SMPLH_selected_point_mujoco_force_N": {"color": "#1f77b4", "linestyle": "-", "linewidth": 1.5, "visible": true, "label": "MuJoCo force"},
       "SMPLH_selected_point_torque_force_N": {"color": "#ff7f0e", "linestyle": "-", "linewidth": 1.5, "visible": true, "label": "Torque force"},
+      "SMPLH_selected_point_observer_force_N": {"color": "#17becf", "linestyle": "-", "linewidth": 1.5, "visible": true, "label": "Observer force"},
       "SMPLH_selected_point_ForceMaxN": {"color": "#d62728", "linestyle": "--", "linewidth": 1.5, "visible": true, "label": "Force limit"}
     },
     {
