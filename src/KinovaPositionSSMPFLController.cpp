@@ -363,21 +363,6 @@ KinovaPositionSSMPFLController::ConvexMeasurement KinovaPositionSSMPFLController
   return ConvexMeasurement::Ready;
 }
 
-const human_robot_distance::Snapshot * KinovaPositionSSMPFLController::distanceSnapshot() const
-{
-  static const std::string key = human_robot_distance::datastoreKey;
-  if(!datastore().has(key)) return nullptr;
-  try
-  {
-    const auto & snapshot = datastore().get<human_robot_distance::Snapshot>(key);
-    return snapshot.ready && snapshot.error.empty() ? &snapshot : nullptr;
-  }
-  catch(const std::exception &)
-  {
-    return nullptr; // Another publisher uses this key with an incompatible type.
-  }
-}
-
 void KinovaPositionSSMPFLController::pauseMotion(const std::string & reason)
 {
   if(!fallback_ || fallbackReason_ != reason) mc_rtc::log::warning("SSM+PFL pausing command: {}", reason);
@@ -409,28 +394,29 @@ bool KinovaPositionSSMPFLController::updateSafetyRows()
 #ifdef WITH_SMPLH_CONTACT_LOGGING
   selectedObserverForceN_ = std::numeric_limits<double>::quiet_NaN();
 #endif
-  if(!humanName_.empty())
+  if(humanName_.empty())
   {
-    const auto measurement = measureConvexDistances();
-    if(measurement == ConvexMeasurement::NoHuman)
-    {
-      safetyConstraint_->clear();
-      fallback_ = false;
-      fallbackReason_.clear();
-      sampleAge_ = std::numeric_limits<double>::quiet_NaN();
-#ifdef WITH_SMPLH_CONTACT_LOGGING
-      publishContactSelection();
-#endif
-      return true;
-    }
-    if(measurement == ConvexMeasurement::Unavailable)
-    {
-      pauseMotion(convexSnapshot_.error);
-      return false;
-    }
+    pauseMotion("SSMPFL.HumanRobot is not configured");
+    return false;
   }
-  const auto * snapshot = humanName_.empty() ? distanceSnapshot() : &convexSnapshot_;
-  if(!snapshot) { pauseMotion("distance snapshot unavailable or worker error"); return false; }
+  const auto measurement = measureConvexDistances();
+  if(measurement == ConvexMeasurement::NoHuman)
+  {
+    safetyConstraint_->clear();
+    fallback_ = false;
+    fallbackReason_.clear();
+    sampleAge_ = std::numeric_limits<double>::quiet_NaN();
+#ifdef WITH_SMPLH_CONTACT_LOGGING
+    publishContactSelection();
+#endif
+    return true;
+  }
+  if(measurement == ConvexMeasurement::Unavailable)
+  {
+    pauseMotion(convexSnapshot_.error);
+    return false;
+  }
+  const auto * snapshot = &convexSnapshot_;
   sampleAge_ = time_ - snapshot->sample_simulation_time;
   if(!std::isfinite(sampleAge_) || sampleAge_ < -solver().dt() || sampleAge_ > maxSampleAge_)
   { pauseMotion("distance sample stale or timestamp invalid"); return false; }

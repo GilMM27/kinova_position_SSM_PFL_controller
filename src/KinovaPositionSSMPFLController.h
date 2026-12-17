@@ -29,7 +29,6 @@ struct KinovaPositionSSMPFLController_DLLAPI KinovaPositionSSMPFLController : pu
   bool run() override;
 
 private:
-  const human_robot_distance::Snapshot * distanceSnapshot() const;
   void configureConvexDistances(const std::string & humanName);
   enum class ConvexMeasurement
   {
