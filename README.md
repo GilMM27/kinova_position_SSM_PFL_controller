@@ -1,10 +1,10 @@
 # Kinova position SSM+PFL controller
 
-`KinovaPositionSSMPFLController` drives the Kinova Gen3 tool to a position target set in `mc_rtc_gui`. It feeds live distance measurements to the `mc_solver::SSMPFLConstraint` in mc_rtc. When measurements are missing or stale, it keeps the last position command and retains the requested target for automatic retry. The controller builds with `mc_rtc` and the header-only [`human_robot_distance_api`](https://github.com/GilMM27/human_robot_distance_api) package. At runtime it needs the Kinova robot module and a publisher of the `HumanRobotDistance::Snapshot` datastore entry using the shared API header.
+The Kinova position controller drives the Kinova Gen3 tool to a GUI position target. For live tracking it obtains separation measurements from the mc_rtc SSM+PFL constraint. Set `SSMPFL.HumanRobot` to the tracked robot name. The controller holds its last command if the human robot is unconfigured or tracking status is unavailable.
 
 ## Source layout
 
-`src/KinovaPositionSSMPFLController.cpp` implements the controller in a shared library. `src/api.h` exports its class symbols, and `src/lib.cpp` registers the loadable mc_rtc controller. `src/CMakeLists.txt` builds and installs both targets. The SSM+PFL row math and solver registration live in mc_rtc's `mc_tvm` and `mc_solver` libraries. The snapshot type comes from `human_robot_distance_api`; producers and consumers use the same installed header and datastore key.
+`src/KinovaPositionSSMPFLController.cpp` implements the controller in a shared library. `src/api.h` exports its class symbols, and `src/lib.cpp` registers the loadable mc_rtc controller. `src/CMakeLists.txt` builds and installs both targets. The SSM+PFL row math and solver registration live in mc_rtc's `mc_tvm` and `mc_solver` libraries.
 
 ## Build with the superbuild
 
@@ -20,7 +20,7 @@ The smoke test requires the Kinova robot module and is disabled by default. Conf
 
 ## Run
 
-Set `MainRobot: Kinova`, `Enabled: KinovaPositionSSMPFLController`, and `Timestep: 0.001` in `mc_rtc.yaml`. Copy `examples/ssm_pfl_example.yaml` to `~/.config/mc_rtc/controllers/KinovaPositionSSMPFLController.yaml` and set the 14 `Regions` values and the monitored `Links` list under the `constraints:` entry with `type: ssmPfl`. In an existing override, replace `capacity` with the seven-joint `Links` list from the example. The constraint creates one fixed QP row per region/link pair, so the row count is inferred and no `capacity` setting is used. Omit its `Weight` for hard speed rows, or set a positive weight for soft rows. Keep `SSMPFL.MaxSampleAgeSeconds` and `SSMPFL.MaxModelWitnessErrorM` in the controller's input configuration. The controller uses sampled human velocity for both moving and held playback. Held playback supplies a valid zero velocity. Missing or invalid measurements pause command updates; the requested GUI target remains and is retried when valid measurements return. A failed hard QP likewise leaves the last command in place and is retried on the next tick.
+Set `MainRobot: Kinova`, `Enabled: KinovaPositionSSMPFLController`, and `Timestep: 0.001` in `mc_rtc.yaml`. Copy `examples/ssm_pfl_example.yaml` to `~/.config/mc_rtc/controllers/KinovaPositionSSMPFLController.yaml` and set the 14 `Regions` values and the monitored `Links` list under the `constraints:` entry with `type: ssmPfl`. In an existing override, replace `capacity` with the seven-joint `Links` list from the example. The constraint creates one fixed QP row per region/link pair, so the row count is inferred and no `capacity` setting is used. Speed rows are hard constraints. Keep `SSMPFL.MaxSampleAgeSeconds` and `SSMPFL.MaxModelWitnessErrorM` in the controller's input configuration. The controller uses sampled human velocity for both moving and held playback. Held playback supplies a valid zero velocity. Invalid measurements pause command updates; the requested GUI target remains and is retried when valid measurements return. A failed hard QP likewise leaves the last command in place and is retried on the next tick.
 
 `PositionTask.Weight` and `PositionTask.Stiffness` control the tool task. `PostureTask.Weight` and `PostureTask.Stiffness` control the weak posture preference. In `mc_rtc_gui`, move **Tasks → KinovaToolPosition → pos_target** to set the world-frame XYZ target.
 
