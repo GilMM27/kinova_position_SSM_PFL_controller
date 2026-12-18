@@ -6,7 +6,8 @@
 
 int main(int argc, char ** argv)
 {
-  if(argc != 2) throw std::runtime_error("expected SSMPFL configuration path");
+  if(argc != 2 && argc != 3)
+    throw std::runtime_error("expected SSMPFL configuration path and optional mass formulation");
   mc_rtc::Configuration config;
   config.load(std::string(argv[1]));
   config.add("PositionTask", mc_rtc::Configuration::fromYAMLData("Weight: 5.0\nStiffness: 2.0"));
@@ -17,6 +18,7 @@ int main(int argc, char ** argv)
   config("PositionTask").remove("Weight"); // Exercise the controller default separately.
   config("PositionTask").remove("Stiffness");
   auto constraintConfig = config("constraints")[0];
+  if(argc == 3) constraintConfig.add("MassFormulation", std::string(argv[2]));
   std::vector<std::string> configuredLinks = constraintConfig("Links");
   std::reverse(configuredLinks.begin(), configuredLinks.end());
   constraintConfig.add("Links", configuredLinks);
@@ -52,4 +54,43 @@ int main(int argc, char ** argv)
   if(!controller.run()) throw std::runtime_error("controller failed without a distance sample");
   if((task->position() - initialTarget).norm() > 1e-10 || controller.robot().q() != initialQ)
     throw std::runtime_error("missing distance sample changed the target or command");
+
+  // Exercise the configured mass model on the real Kinova model with every
+  // region/link row populated, independently of the live human producer.
+  mc_solver::SSMPFLConstraint * safety = nullptr;
+  for(auto * constraint : controller.solver().constraints())
+  {
+    auto * ssmPfl = dynamic_cast<mc_solver::SSMPFLConstraint *>(constraint);
+    if(ssmPfl) safety = ssmPfl;
+  }
+  if(!safety) throw std::runtime_error("missing SSM+PFL constraint");
+  std::vector<mc_solver::SSMPFLConstraint::Measurement> measurements;
+  for(const auto & [region, link] : safety->pairs())
+  {
+    mc_solver::SSMPFLConstraint::Measurement m;
+    m.region = region;
+    m.link = link;
+    m.robotBody = controller.robot().mb().body(controller.robot().jointIndexByName(link)).name();
+    m.robotPointBodyLocal = Eigen::Vector3d(0.02, 0.01, 0.03);
+    m.normal = Eigen::Vector3d(1., 2., 3.).normalized();
+    m.distance = 0.08;
+    measurements.push_back(m);
+  }
+  // A witness at the center of mass has CRB inverse mass exactly 1/m.
+  auto & first = measurements.front();
+  const auto & robot = controller.robot();
+  const auto & pose = robot.bodyPosW(first.robotBody);
+  first.robotPointBodyLocal = pose.rotation() * (robot.com() - pose.translation());
+  safety->setMeasurements(measurements);
+  if(safety->rowData().size() != 98 || !safety->rows().allFinite() || !safety->bounds().allFinite())
+    throw std::runtime_error("invalid SSM+PFL rows for Kinova mass formulation");
+  if(constraintConfig("MassFormulation", std::string("directional")) == "crb")
+  {
+    const auto & region = safety->regions().at(first.region);
+    const double stoppingTime = constraintConfig("StoppingTimeSeconds");
+    const double ssm = std::max(first.distance - region.distanceMarginM, 0.) / stoppingTime;
+    const double expected = ssm + region.forceMaxN / std::sqrt(region.stiffnessNPerM * robot.mass());
+    if(std::abs(safety->rowData().front().robotSpeedBudget - expected) > 1e-10)
+      throw std::runtime_error("Kinova CRB budget does not match the center-of-mass effective mass");
+  }
 }
