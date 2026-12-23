@@ -1,6 +1,6 @@
 # Kinova position SSM+PFL controller
 
-The Kinova position controller drives the Kinova Gen3 tool to a GUI position target. For live tracking it obtains separation measurements from the mc_rtc SSM+PFL constraint. Set `SSMPFL.HumanRobot` to the tracked robot name. The controller holds its last command if the human robot is unconfigured or tracking status is unavailable.
+The Kinova position controller drives the Kinova Gen3 tool to a GUI position target. For live tracking it obtains separation measurements from the mc_rtc SSM+PFL constraint. Set `SSMPFL.HumanRobot` to the tracked robot name. Without a configured human robot, the controller runs the position task with no human SSM+PFL rows. When a human robot is configured but tracking status is unavailable, the controller holds its last command.
 
 ## Source layout
 
