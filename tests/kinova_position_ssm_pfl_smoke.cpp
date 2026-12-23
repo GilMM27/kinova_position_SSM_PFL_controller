@@ -2,6 +2,7 @@
 #include "../src/KinovaPositionSSMPFLController.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 
 int main(int argc, char ** argv)
@@ -111,4 +112,49 @@ int main(int argc, char ** argv)
     if(std::abs(safety->rowData().front().robotSpeedBudget - expected) > 1e-10)
       throw std::runtime_error("Kinova CRB budget does not match the center-of-mass effective mass");
   }
+  // Optional live SMPLH fixture: check the actual convex-query and QP row path.
+  if(std::getenv("SMPL_KALMAN_TEST_CACHE"))
+  {
+    setenv("SMPLH_CACHE", std::getenv("SMPL_KALMAN_TEST_CACHE"), 1);
+    config("SSMPFL").add("HumanRobot", "human");
+    auto humanConfig = config.add("robots").add("human");
+    humanConfig.add("module", "SMPLH");
+    humanConfig.add("passive", true);
+    KinovaPositionSSMPFLController liveController(module, .001, config);
+    liveController.reset({liveController.robot().q()});
+    auto & human = liveController.robots().robot("human");
+    human.q()[0] = {1., 0., 0., 0., 4., 0., 1.};
+    human.forwardKinematics();
+    human.forwardVelocity();
+    mc_solver::SSMPFLConstraint * liveSafety = nullptr;
+    for(auto * constraint : liveController.solver().constraints())
+      if(auto * ssmPfl = dynamic_cast<mc_solver::SSMPFLConstraint *>(constraint)) liveSafety = ssmPfl;
+    if(!liveSafety) throw std::runtime_error("missing live SSM+PFL constraint");
+    mc_rtc::Configuration tracking;
+    tracking.add("acquired", true);
+    tracking.add("fresh", true);
+    tracking.add("velocityValid", true);
+    tracking.add("requiresFresh", true);
+    tracking.add("age", 0.);
+    const std::string trackingKey = "SMPLHTracking::human";
+    liveController.datastore().make<mc_rtc::Configuration>(trackingKey, tracking);
+    if(!liveController.run()) throw std::runtime_error("baseline live controller failed");
+    const auto baseline = liveSafety->rowData();
+    if(baseline.size() != 98) throw std::runtime_error("missing baseline live rows");
+
+    std::vector<double> poseError(25, .01), rateError(25, .02);
+    poseError[24] = .1;
+    rateError[24] = .3;
+    tracking.add("kalmanPoseError", poseError);
+    tracking.add("kalmanRateError", rateError);
+    tracking.add("age", .02);
+    liveController.datastore().assign<mc_rtc::Configuration>(trackingKey, tracking);
+    if(!liveController.run()) throw std::runtime_error("filtered live controller failed");
+    const auto corrected = liveSafety->rowData();
+    if(corrected.size() != baseline.size()) throw std::runtime_error("missing filtered live rows");
+    for(size_t i = 0; i < corrected.size(); ++i)
+      if(corrected[i].robotSpeedBudget >= baseline[i].robotSpeedBudget - .3)
+        throw std::runtime_error("Kalman uncertainty did not reduce the robot speed budget");
+  }
+
 }
