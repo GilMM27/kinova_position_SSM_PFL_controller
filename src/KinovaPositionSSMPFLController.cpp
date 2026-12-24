@@ -12,7 +12,6 @@
 #include <mc_rtc/gui/Label.h>
 #include <mc_rtc/gui/plot.h>
 #include <RBDyn/MultiBodyConfig.h>
-#include <RBDyn/Jacobian.h>
 
 #include <algorithm>
 #include <array>
@@ -238,10 +237,6 @@ KinovaPositionSSMPFLController::KinovaPositionSSMPFLController(
     configureConvexDistances(safety("HumanRobot"));
   }
   safety("MaxModelWitnessErrorM", maxModelWitnessError_);
-  if(safety.has("HumanKalmanFilter"))
-    humanPointSpeedBound_ = safety("HumanKalmanFilter")("HumanPointSpeedBoundMps", 2.);
-  if(!std::isfinite(humanPointSpeedBound_) || humanPointSpeedBound_ <= 0.)
-    mc_rtc::log::error_and_throw("HumanKalmanFilter.HumanPointSpeedBoundMps must be positive and finite");
   if(!std::isfinite(maxSampleAge_) || maxSampleAge_ <= 0
      || !std::isfinite(maxModelWitnessError_) || maxModelWitnessError_ <= 0)
     mc_rtc::log::error_and_throw("Invalid SSMPFL tolerance");
@@ -496,24 +491,6 @@ KinovaPositionSSMPFLController::ConvexMeasurement KinovaPositionSSMPFLController
   const auto array = [](const Eigen::Vector3d & v) -> std::array<double, 3> { return {v.x(), v.y(), v.z()}; };
   try
   {
-    const bool filtered = tracking.has("kalmanPoseError") || tracking.has("kalmanRateError");
-    std::vector<double> poseError, rateError;
-    std::map<int, size_t> smplJointIndices;
-    const auto & human = robots().robot(humanName_);
-    if(filtered)
-    {
-      poseError = static_cast<std::vector<double>>(tracking("kalmanPoseError"));
-      rateError = static_cast<std::vector<double>>(tracking("kalmanRateError"));
-      const auto valid = [](const std::vector<double> & error) {
-        return error.size() == 25 && std::all_of(error.begin(), error.end(), [](double value) {
-          return std::isfinite(value) && value >= 0.;
-        });
-      };
-      if(!valid(poseError) || !valid(rateError)) throw std::runtime_error("Invalid Kalman tracking uncertainty");
-      smplJointIndices.emplace(0, 0);
-      for(size_t i = 1; i < 24; ++i)
-        smplJointIndices.emplace(human.jointIndexByName("smplh_joint_" + std::to_string(i)), i);
-    }
     for(const auto & result : safetyConstraint_->measureConvexPairs(useHumanVelocity))
     {
       const auto & measurement = result.measurement;
@@ -526,41 +503,9 @@ KinovaPositionSSMPFLController::ConvexMeasurement KinovaPositionSSMPFLController
       sample.robot_point = array(measurement.robotPointWorld);
       sample.direction = array(-measurement.normal);
       sample.robot_point_body_local = array(measurement.robotPointBodyLocal);
-      Eigen::Vector3d humanVelocity = measurement.humanVelocity;
-      if(filtered)
-      {
-        // Propagate local orientation/rate uncertainty to the closest human point.
-        // Isotropic root translation contributes directly in world coordinates.
-        const auto & body = human.convex(measurement.region).first;
-        const auto local = (sva::PTransformd(measurement.humanPointWorld) * human.bodyPosW(body).inv()).translation();
-        rbd::Jacobian jacobian(human.mb(), body, local);
-        const auto & j = jacobian.jacobian(human.mb(), human.mbc());
-        double positionMargin = poseError[24];
-        double velocityMargin = rateError[24];
-        int column = 0;
-        for(int joint : jacobian.jointsPath())
-        {
-          const int dof = human.mb().joint(joint).dof();
-          if(dof >= 3)
-          {
-            const size_t index = smplJointIndices.at(joint);
-            const double lever = j.block<3, 3>(3, column).norm();
-            positionMargin += lever * poseError[index];
-            velocityMargin += lever * rateError[index];
-          }
-          column += dof;
-        }
-        // Include motion during the time since the camera observation.
-        if(!useHumanVelocity) velocityMargin = std::max(velocityMargin, humanPointSpeedBound_);
-        const double speed = std::max(humanPointSpeedBound_, humanVelocity.norm() + velocityMargin);
-        sample.distance = std::max(0., sample.distance - positionMargin - age * speed);
-        // The separation normal points towards the human. A negative projection
-        // represents approach towards the robot.
-        humanVelocity -= velocityMargin * measurement.normal;
-      }
-      sample.human_velocity = array(humanVelocity);
+      sample.human_velocity = array(measurement.humanVelocity);
       sample.robot_velocity = array(result.robotVelocity);
-      sample.human_velocity_valid = humanVelocity.allFinite();
+      sample.human_velocity_valid = measurement.humanVelocity.allFinite();
       sample.robot_velocity_valid = result.robotVelocity.allFinite();
       sample.closest_points_valid = measurement.witnessesValid;
       sample.direction_valid = measurement.normal.allFinite();

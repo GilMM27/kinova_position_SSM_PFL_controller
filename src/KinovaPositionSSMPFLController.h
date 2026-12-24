@@ -84,7 +84,6 @@ private:
   double sampleAge_ = 0;
   double maxSampleAge_ = 0.1;
   double maxModelWitnessError_ = 0.1;
-  double humanPointSpeedBound_ = 2.;
   int activePairs_ = 0;
   double limitingSpeed_ = 0;
   // The limiting pair has the smallest speed margin. The plotted pair has
