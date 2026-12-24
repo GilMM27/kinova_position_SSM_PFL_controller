@@ -234,7 +234,7 @@ KinovaPositionSSMPFLController::KinovaPositionSSMPFLController(
   const auto safety = config("SSMPFL");
   safety("MaxSampleAgeSeconds", maxSampleAge_);
   if (!impactMode_ && safety.has("HumanRobot")) {
-    configureConvexDistances(safety("HumanRobot"));
+    configureConvexDistances(safety("HumanRobot"), safety);
   }
   safety("MaxModelWitnessErrorM", maxModelWitnessError_);
   if(!std::isfinite(maxSampleAge_) || maxSampleAge_ <= 0
@@ -447,9 +447,12 @@ void KinovaPositionSSMPFLController::updateContactForces()
 }
 #endif
 
-void KinovaPositionSSMPFLController::configureConvexDistances(const std::string & humanName)
+void KinovaPositionSSMPFLController::configureConvexDistances(const std::string & humanName,
+                                                                const mc_rtc::Configuration & safety)
 {
-  safetyConstraint_->configureConvexPairs(robots().robot(humanName));
+  safetyConstraint_->configureConvexPairs(robots().robot(humanName),
+      safety("HumanConvexes", std::map<std::string, std::vector<std::string>>{}));
+  trackingStatusKey_ = safety("TrackingStatusKey", "SMPLHTracking::" + humanName);
   humanName_ = humanName;
   convexSnapshot_.regions.reserve(safetyConstraint_->pairs().size());
   logger().addLogEntry("SSMPFL_convex_query_seconds", [this]() { return convexQuerySeconds_; });
@@ -462,7 +465,7 @@ KinovaPositionSSMPFLController::ConvexMeasurement KinovaPositionSSMPFLController
   convexSnapshot_.regions.clear();
   convexQuerySeconds_ = 0.;
   if(humanName_.empty()) { return ConvexMeasurement::NoHuman; }
-  const auto key = "SMPLHTracking::" + humanName_;
+  const auto & key = trackingStatusKey_;
   if(!datastore().has(key))
   {
     convexSnapshot_.error = "tracking status unavailable";
