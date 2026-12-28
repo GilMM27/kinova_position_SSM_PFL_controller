@@ -39,6 +39,14 @@ int main(int argc, char ** argv)
   if(std::abs(task->stiffness() - 2.0) > 1e-12) throw std::runtime_error("position task default stiffness is not 2");
   if(std::abs(posture->weight() - 0.1) > 1e-12 || std::abs(posture->stiffness() - 1.0) > 1e-12)
     throw std::runtime_error("preferred posture task default gains are incorrect");
+  const auto validPosture = controller.robot().q();
+  auto invalidPosture = validPosture;
+  invalidPosture.at(controller.robot().jointIndexByName("joint_4")).at(0) = -2.4612;
+  bool rejected = false;
+  try { controller.reset({invalidPosture}); }
+  catch(const std::exception &) { rejected = true; }
+  if(!rejected) throw std::runtime_error("startup posture outside the joint damper range was accepted");
+  controller.reset({validPosture});
   auto displacedPosture = controller.robot().q();
   displacedPosture.at(controller.robot().jointIndexByName("joint_1")).at(0) += 0.1;
   posture->posture(displacedPosture);
@@ -48,12 +56,22 @@ int main(int argc, char ** argv)
   const Eigen::Vector3d initial = controller.robot().frame("tool_frame").position().translation();
   if((task->position() - initial).norm() > 1e-10)
     throw std::runtime_error("position target was not initialized to tool position");
+  if(!controller.gui()->handleRequest({"Tool goal"}, "+X (5 cm)", {})
+     || (task->position() - initial - Eigen::Vector3d(0.05, 0., 0.)).norm() > 1e-10
+     || !controller.gui()->handleRequest({"Tool goal"}, "-X (5 cm)", {})
+     || (task->position() - initial).norm() > 1e-10)
+    throw std::runtime_error("Cartesian goal jog buttons did not update the target correctly");
   const Eigen::Vector3d initialTarget = initial + Eigen::Vector3d(0.1, 0.0, 0.0);
   const auto initialQ = controller.robot().q();
+  if(!controller.run() || controller.robot().q() != initialQ)
+    throw std::runtime_error("startup command changed before an operator position target");
   task->position(initialTarget);
-  if(!controller.run()) throw std::runtime_error("controller failed without a distance sample");
-  if((task->position() - initialTarget).norm() > 1e-10 || controller.robot().q() != initialQ)
-    throw std::runtime_error("missing distance sample changed the target or command");
+  for(int i = 0; i < 10; ++i)
+  {
+    if(!controller.run()) throw std::runtime_error("controller failed with no configured human");
+  }
+  if((task->position() - initialTarget).norm() > 1e-10 || controller.robot().q() == initialQ)
+    throw std::runtime_error("controller did not follow the position target with no configured human");
 
   // Exercise the configured mass model on the real Kinova model with every
   // region/link row populated, independently of the live human producer.

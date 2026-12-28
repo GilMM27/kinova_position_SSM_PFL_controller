@@ -9,7 +9,7 @@
 #include <mc_tasks/PostureTask.h>
 #include <mc_solver/SSMPFLConstraint.h>
 #ifdef WITH_SMPLH_CONTACT_LOGGING
-#  include <mc_mujoco/SmplhContactForces.h>
+#include "SensorImpact.h"
 #endif
 
 #include <array>
@@ -39,12 +39,22 @@ private:
   ConvexMeasurement measureConvexDistances();
   bool updateSafetyRows();
 
+  bool impactMode_ = false;
+#ifdef WITH_SMPLH_CONTACT_LOGGING
+  SensorImpact impact_;
+  std::vector<std::vector<double>> rest_;
+  ConvexMeasurement fixtureDistances();
+#endif
   std::string humanName_;
   human_robot_distance::Snapshot convexSnapshot_;
   double convexQuerySeconds_ = 0.;
+  void holdCommand();
   void pauseMotion(const std::string & reason);
   void addSpeedPlot();
 
+  double jointVelocityPercent_ = 0.95;
+  Eigen::Vector3d initialPosition_ = Eigen::Vector3d::Zero();
+  bool awaitingPositionTarget_ = false;
   std::shared_ptr<mc_tasks::PositionTask> positionTask_;
   std::shared_ptr<mc_tasks::PostureTask> postureTask_;
   std::shared_ptr<mc_solver::SSMPFLConstraint> safetyConstraint_;
