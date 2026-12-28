@@ -9,10 +9,15 @@
 #endif
 
 #include <mc_rbdyn/RobotLoader.h>
+#ifdef WITH_BOTA_HARDWARE
+#include "BotaSample.h"
+#include <sch/S_Object/S_Cylinder.h>
+#endif
 #include <mc_rbdyn/SCHAddon.h>
 #include <mc_rtc/gui/Label.h>
 #include <mc_rtc/gui/plot.h>
 #include <RBDyn/MultiBodyConfig.h>
+#include <RBDyn/Jacobian.h>
 
 #include <algorithm>
 #include <array>
@@ -80,14 +85,27 @@ KinovaPositionSSMPFLController::KinovaPositionSSMPFLController(
   // PositionTask supplies its own draggable GUI target. Its constructor uses
   // critical damping for the configured stiffness.
   impactMode_ = config.has("SensorImpact");
-#ifdef WITH_SMPLH_CONTACT_LOGGING
+  if(impactMode_)
+  {
+    const std::string source = config("SensorImpact")("Source", std::string("Simulation"));
+    if(source != "Simulation" && source != "Bota")
+      mc_rtc::log::error_and_throw("SensorImpact.Source must be Simulation or Bota");
+    hardwareImpact_ = source == "Bota";
+#ifndef WITH_BOTA_HARDWARE
+    if(hardwareImpact_) mc_rtc::log::error_and_throw("Bota impact requires WITH_BOTA_HARDWARE");
+#endif
+#ifndef WITH_SMPLH_CONTACT_LOGGING
+    if(!hardwareImpact_) mc_rtc::log::error_and_throw("Simulation impact requires WITH_SMPLH_CONTACT_LOGGING");
+#endif
+  }
+#ifdef WITH_SENSOR_IMPACT
   if (impactMode_) {
     auto cfg = config("SensorImpact");
     auto &x = impact_;
     x.region = cfg("Region", std::string("right_hand"));
-    x.body = cfg("Body", std::string("bracelet_link"));
+    x.body = cfg("Body", std::string(hardwareImpact_ ? "bft_sens_ecat_m8_wrench" : "bracelet_link"));
     x.link = cfg("Link", std::string("joint_7"));
-    x.offset = cfg("Point", Eigen::Vector3d(0, 0, -.061525));
+    x.offset = cfg("Point", hardwareImpact_ ? Eigen::Vector3d::Zero().eval() : Eigen::Vector3d(0, 0, -.061525));
     if (cfg.has("Speed") || cfg.has("Overrun"))
       throw std::runtime_error("Replace SensorImpact Speed and Overrun with TargetPenetration in metres");
     cfg("Clearance", x.clearance);
@@ -112,23 +130,27 @@ KinovaPositionSSMPFLController::KinovaPositionSSMPFLController(
                            }),
         mc_rtc::gui::NumberInput("Pre-impact clearance (m)", [this]() { return impact_.clearance; },
           [this](double value) {
-            if (impact_.state == "Rest" && std::isfinite(value) && value > 0)
+            if (impact_.state == "Rest" && !hardwareImpact_ && std::isfinite(value) && value > 0)
               impact_.clearance = value;
           }),
         mc_rtc::gui::NumberInput("Target penetration (m)", [this]() { return impact_.penetration; },
           [this](double value) {
-            if (impact_.state == "Rest" && std::isfinite(value) && value > 0)
+            if (impact_.state == "Rest" && !hardwareImpact_ && std::isfinite(value) && value > 0)
               impact_.penetration = value;
           }),
         mc_rtc::gui::NumberInput("Position tolerance (m)", [this]() { return impact_.positionTolerance; },
           [this](double value) {
-            if (impact_.state == "Rest" && std::isfinite(value) && value > 0)
+            if (impact_.state == "Rest" && !hardwareImpact_ && std::isfinite(value) && value > 0)
               impact_.positionTolerance = value;
           }),
         mc_rtc::gui::Button("Start",
                             [this]() {
                               if (impact_.state == "Rest" &&
-                                  impact_.fixture.enabled) {
+                                  impact_.fixture.enabled
+#ifdef WITH_BOTA_HARDWARE
+                                  && (!hardwareImpact_ || hardware_.ready)
+#endif
+                                  ) {
                                 ++impact_.trial;
                                 impact_.enter("PreImpact");
                               }
@@ -164,7 +186,7 @@ KinovaPositionSSMPFLController::KinovaPositionSSMPFLController(
   } else
 #else
   if (impactMode_)
-    throw std::runtime_error("SensorImpact requires simulator contact logging");
+    throw std::runtime_error("SensorImpact is unavailable in this build");
 #endif
     positionTask_ = std::make_shared<mc_tasks::PositionTask>(
         "tool_frame", robots(), robot().robotIndex(), positionStiffness,
@@ -225,6 +247,9 @@ KinovaPositionSSMPFLController::KinovaPositionSSMPFLController(
   const auto safety = config("SSMPFL");
   if(!safetyConstraint_) mc_rtc::log::error_and_throw("Kinova requires one ssmPfl constraint");
   const auto & parameters = safetyConstraint_->regions();
+#ifdef WITH_BOTA_HARDWARE
+  if(hardwareImpact_) { configureHardwareImpact(config("SensorImpact")); }
+#endif
   const auto regionCount = impactMode_ ? 1 : parameters.size();
   if(safetyConstraint_->pairs().size() != regionCount * links.size())
     mc_rtc::log::error_and_throw("Kinova requires the configured SSM+PFL region/link pairs");
@@ -384,13 +409,25 @@ void KinovaPositionSSMPFLController::reset(const mc_control::ControllerResetData
   initialPosition_ = positionTask_->position();
   awaitingPositionTarget_ = !impactMode_ && (humanName_.empty() || std::getenv("SMPL_NLF_HARDWARE"));
   postureTask_->posture(robot().q());
-#ifdef WITH_SMPLH_CONTACT_LOGGING
+#ifdef WITH_SENSOR_IMPACT
   if (impactMode_) {
     rest_ = robot().q();
     impact_.home = impact_.target = positionTask_->position();
     impact_.enter("Rest");
     impact_.stamp = -1;
     impact_.fixture = {};
+#ifdef WITH_BOTA_HARDWARE
+    if(hardwareImpact_)
+    {
+      hardware_.orientationTask->reset();
+      hardware_.homeOrientation = hardware_.orientationTask->orientation();
+      const auto homeWorld = hardware_.homeOrientation.transpose();
+      const Eigen::Quaterniond align = Eigen::Quaterniond::FromTwoVectors(homeWorld.col(2), hardware_.axis);
+      hardware_.impactOrientation = (align.toRotationMatrix() * homeWorld).transpose();
+      hardware_.ready = hardware_.contact = false;
+      hardware_.readyTime = 0;
+    }
+#endif
   }
 #endif
   safetyConstraint_->clear();
@@ -606,7 +643,15 @@ KinovaPositionSSMPFLController::fixtureDistances() {
       !safetyConstraint_->regions().count(x.region))
     return ConvexMeasurement::Unavailable;
   x.stamp = snap.time;
-  x.fixture = f;
+  x.fixture.enabled = f.enabled;
+  x.fixture.unexpected = f.unexpected;
+  x.fixture.contacts = f.contacts;
+  x.fixture.displacement = f.displacement;
+  x.fixture.travel = f.travel;
+  x.fixture.spring = f.spring;
+  x.fixture.damping = f.damping;
+  x.fixture.face = f.face;
+  x.fixture.axis = f.axis;
   convexSnapshot_.regions.clear();
   bool found = false;
   for (size_t i = 0; i < links.size(); ++i) {
@@ -634,6 +679,188 @@ KinovaPositionSSMPFLController::fixtureDistances() {
 }
 #endif
 
+#ifdef WITH_BOTA_HARDWARE
+void KinovaPositionSSMPFLController::configureHardwareImpact(const mc_rtc::Configuration & config)
+{
+  auto & h = hardware_;
+  auto & x = impact_;
+  const Eigen::Vector3d face = config("FixtureFace");
+  const Eigen::Vector3d axis = config("FixtureAxis");
+  h.face = face;
+  h.axis = axis;
+  h.radius = config("FixtureRadius");
+  h.thickness = config("FixtureThickness");
+  h.travel = config("MaxTravel");
+  h.contactN = config("ContactForceN");
+  h.releaseN = config("ReleaseForceN");
+  h.maximumN = config("MaxForceN");
+  h.orientationTolerance = config("OrientationToleranceRad");
+  h.lateralTolerance = config("LateralToleranceM");
+  h.forceSign = config("ForceSign", 1.0);
+  h.sensor = config("ForceSensor", std::string("BotaForceSensor"));
+  const auto positive = [](double v) { return std::isfinite(v) && v > 0; };
+  if(!h.face.allFinite() || !h.axis.allFinite() || !positive(h.axis.norm())
+     || !positive(h.radius) || !positive(h.thickness) || !positive(h.travel)
+     || !positive(h.contactN) || !positive(h.maximumN) || h.maximumN <= h.contactN
+     || !std::isfinite(h.releaseN) || h.releaseN < 0 || h.releaseN >= h.contactN
+     || !positive(h.orientationTolerance) || h.orientationTolerance >= 0.5
+     || !positive(h.lateralTolerance) || h.lateralTolerance >= h.radius
+     || (h.forceSign != 1.0 && h.forceSign != -1.0) || x.penetration >= h.travel
+     || !robot().hasForceSensor(h.sensor) || robot().forceSensor(h.sensor).parentBody() != x.body
+     || x.link != "joint_7" || !safetyConstraint_->regions().count(x.region))
+    mc_rtc::log::error_and_throw("Invalid Bota impact configuration or incompatible robot module");
+  h.axis.normalize();
+  const double orientationStiffness = config("OrientationStiffness", 5.0);
+  const double orientationWeight = config("OrientationWeight", 100.0);
+  if(!positive(orientationStiffness) || !positive(orientationWeight))
+    mc_rtc::log::error_and_throw("Invalid Bota orientation task gains");
+  h.orientationTask = std::make_shared<mc_tasks::OrientationTask>(robot().frame("ImpactPoint"),
+      orientationStiffness, orientationWeight);
+  solver().addTask(h.orientationTask);
+
+  // A rigid, registered cylinder represents the unloaded CBSF measuring plate.
+  // The Bota wrench and measured flange position provide the contact and travel signals.
+  auto & ground = robots().robot("ground");
+  const auto & body = ground.mb().body(0).name();
+  const auto & pose = ground.bodyPosW(body);
+  const Eigen::Vector3d a = pose.rotation() * (h.face - pose.translation());
+  const Eigen::Vector3d b = pose.rotation() * (h.face + h.thickness * h.axis - pose.translation());
+  ground.addConvex("CBSF_plate", body, std::make_shared<sch::S_Cylinder>(
+      sch::Point3(a.x(), a.y(), a.z()), sch::Point3(b.x(), b.y(), b.z()), h.radius));
+  safetyConstraint_->configureConvexPairs(ground, {{x.region, {"CBSF_plate"}}});
+  gui()->addElement({"SensorImpact"},
+      mc_rtc::gui::Label("Bota ready", [this]() { return hardware_.ready ? "Ready" : "Waiting for valid unloaded data"; }),
+      mc_rtc::gui::Label("Normal force (N)", [this]() { return hardware_.normalForce; }),
+      mc_rtc::gui::Label("Bota sample age (s)", [this]() { return hardware_.sampleAge; }));
+  logger().addLogEntry("Impact_bota_normal_N", [this]() { return hardware_.normalForce; });
+  logger().addLogEntry("Impact_bota_sample_age_s", [this]() { return hardware_.sampleAge; });
+  logger().addLogEntry("Impact_bota_timestamp", [this]() { return static_cast<double>(hardware_.timestamp); });
+  logger().addLogEntry("Impact_bota_ready", [this]() { return hardware_.ready; });
+  logger().addLogEntry("Impact_bota_wrench", [this]() {
+    return realRobot().forceSensor(hardware_.sensor).wrench();
+  });
+}
+
+Eigen::Vector3d KinovaPositionSSMPFLController::measuredImpactPoint() const
+{
+  const auto & pose = realRobot().bodyPosW(impact_.body);
+  return pose.translation() + pose.rotation().transpose() * impact_.offset;
+}
+
+bool KinovaPositionSSMPFLController::hardwareAligned() const
+{
+  const Eigen::Vector3d normal = realRobot().bodyPosW(impact_.body).rotation().transpose().col(2);
+  return normal.allFinite() && normal.dot(hardware_.axis) >= std::cos(hardware_.orientationTolerance);
+}
+
+KinovaPositionSSMPFLController::ConvexMeasurement KinovaPositionSSMPFLController::hardwareFixtureDistances()
+{
+  auto & h = hardware_;
+  auto & x = impact_;
+  auto & f = x.fixture;
+  h.ready = false;
+  f.enabled = false;
+  h.sampleAge = std::numeric_limits<double>::infinity();
+  h.normalForce = std::numeric_limits<double>::quiet_NaN();
+  convexSnapshot_.error = "Missing, stale or invalid Bota sample";
+  if(!datastore().has(BotaSample::key)) { h.readyTime = 0; return ConvexMeasurement::Unavailable; }
+  const auto & status = datastore().get<BotaSample>(BotaSample::key);
+  h.sampleAge = status.age;
+  h.newSample = h.timestamp != status.timestamp;
+  h.timestamp = status.timestamp;
+  if(!status.valid) { h.readyTime = 0; return ConvexMeasurement::Unavailable; }
+  const auto & measured = realRobot();
+  const auto & sensor = measured.forceSensor(h.sensor);
+  const Eigen::Vector3d forceWorld = sensor.worldWrenchWithoutGravity(measured).force();
+  h.normalForce = -h.forceSign * h.axis.dot(forceWorld);
+  const Eigen::Vector3d point = measuredImpactPoint();
+  if(!forceWorld.allFinite() || !point.allFinite() || !std::isfinite(h.normalForce))
+  {
+    h.readyTime = 0;
+    return ConvexMeasurement::Unavailable;
+  }
+  const double travel = h.axis.dot(point - h.face);
+  const double lateral = (point - h.face - travel * h.axis).norm();
+  h.contact = h.contact ? h.normalForce > h.releaseN : h.normalForce >= h.contactN;
+  f.contacts = h.contact ? 1 : 0;
+  f.displacement = std::max(0., travel);
+  f.travel = h.travel;
+  f.spring = f.damping = std::numeric_limits<double>::quiet_NaN();
+  f.unexpected = forceWorld.norm() > h.maximumN || (h.contact && travel < -x.positionTolerance)
+      || (!h.contact && forceWorld.norm() >= h.contactN);
+  if(x.state == "Approach" || x.state == "Retract")
+    f.unexpected = f.unexpected || lateral > h.lateralTolerance || !hardwareAligned();
+  for(int k = 0; k < 3; ++k) { f.face[k] = h.face[k]; f.axis[k] = h.axis[k]; }
+  convexSnapshot_.regions.clear();
+  try
+  {
+    const auto array = [](const Eigen::Vector3d & v) -> std::array<double, 3> { return {v.x(), v.y(), v.z()}; };
+    for(const auto & result : safetyConstraint_->measureConvexPairs(false))
+    {
+      const auto & m = result.measurement;
+      auto & sample = convexSnapshot_.regions.emplace_back();
+      sample.region = m.region;
+      sample.link = m.link;
+      sample.distance = m.distance;
+      sample.robot_body = m.robotBody;
+      sample.human_point = array(m.humanPointWorld);
+      sample.robot_point = array(m.robotPointWorld);
+      sample.robot_point_body_local = array(m.robotPointBodyLocal);
+      sample.direction = array(-m.normal);
+      sample.robot_velocity = array(result.robotVelocity);
+      if(m.link == x.link && (x.state == "Approach" || x.state == "Retract"))
+      {
+        // The impact row uses the centre of the sensing flange, with the
+        // approach direction of the registered plate. Keep the closest
+        // wrist/tool clearance as a conservative distance bound.
+        const Eigen::Vector3d modelPoint = robot().frame("ImpactPoint").position().translation();
+        const double gap = h.axis.dot(h.face - modelPoint);
+        sample.distance = std::min(m.distance, std::max(0., gap));
+        if(m.distance <= 1e-6 && gap > x.positionTolerance) { f.unexpected = true; }
+        sample.robot_body = x.body;
+        sample.robot_point = array(modelPoint);
+        sample.robot_point_body_local = array(x.offset);
+        sample.human_point = array(modelPoint + gap * h.axis);
+        sample.direction = array(-h.axis);
+        rbd::Jacobian jac(measured.mb(), x.body, x.offset);
+        sample.robot_velocity = array(jac.velocity(measured.mb(), measured.mbc()).linear());
+      }
+      else if(m.distance <= 1e-6) { f.unexpected = true; }
+      sample.human_velocity = {0., 0., 0.};
+      sample.robot_velocity_valid = true;
+      sample.human_velocity_valid = sample.closest_points_valid = sample.direction_valid = true;
+    }
+  }
+  catch(const std::exception & e)
+  {
+    convexSnapshot_.error = e.what();
+    h.readyTime = 0;
+    return ConvexMeasurement::Unavailable;
+  }
+  h.readyTime = !h.contact && !f.unexpected && f.displacement < f.travel ? h.readyTime + solver().dt() : 0.;
+  h.ready = h.readyTime >= 0.1;
+  f.enabled = true;
+  x.stamp = time_;
+  convexSnapshot_.sample_simulation_time = time_;
+  convexSnapshot_.error.clear();
+  return ConvexMeasurement::Ready;
+}
+#endif
+
+#ifdef WITH_SENSOR_IMPACT
+KinovaPositionSSMPFLController::ConvexMeasurement KinovaPositionSSMPFLController::impactDistances()
+{
+#ifdef WITH_BOTA_HARDWARE
+  if(hardwareImpact_) { return hardwareFixtureDistances(); }
+#endif
+#ifdef WITH_SMPLH_CONTACT_LOGGING
+  return fixtureDistances();
+#else
+  return ConvexMeasurement::Unavailable;
+#endif
+}
+#endif
+
 bool KinovaPositionSSMPFLController::updateSafetyRows()
 {
 #ifdef WITH_SMPLH_CONTACT_LOGGING
@@ -647,8 +874,8 @@ bool KinovaPositionSSMPFLController::updateSafetyRows()
   selectedObserverForceN_ = std::numeric_limits<double>::quiet_NaN();
 #endif
   const auto measurement =
-#ifdef WITH_SMPLH_CONTACT_LOGGING
-      impactMode_ ? fixtureDistances() :
+#ifdef WITH_SENSOR_IMPACT
+      impactMode_ ? impactDistances() :
 #endif
                   measureConvexDistances();
   if(measurement == ConvexMeasurement::NoHuman)
@@ -743,7 +970,7 @@ bool KinovaPositionSSMPFLController::updateSafetyRows()
   }
   activePairs_ = static_cast<int>(rowData.size());
   size_t selected = closestIndex;
-#ifdef WITH_SMPLH_CONTACT_LOGGING
+#ifdef WITH_SENSOR_IMPACT
   if (impactMode_) {
     for (size_t i = 0; i < measurements.size(); ++i)
       if (measurements[i].link == impact_.link)
@@ -753,6 +980,14 @@ bool KinovaPositionSSMPFLController::updateSafetyRows()
     impact_.velocity = m.normal.dot(Eigen::Map<const Eigen::Vector3d>(
         samples.at(safetyConstraint_->pairs()[selected])
             ->robot_velocity.data()));
+#ifdef WITH_BOTA_HARDWARE
+    if(hardwareImpact_)
+    {
+      const auto & measured = realRobot();
+      rbd::Jacobian jac(measured.mb(), impact_.body, impact_.offset);
+      impact_.velocity = hardware_.axis.dot(jac.velocity(measured.mb(), measured.mbc()).linear());
+    }
+#endif
     impact_.selectedRow = selected;
     impact_.limit = rowData[selected].robotSpeedBudget;
     double pfl =
@@ -818,8 +1053,10 @@ bool KinovaPositionSSMPFLController::updateSafetyRows()
 
 bool KinovaPositionSSMPFLController::run()
 {
-#ifdef WITH_SMPLH_CONTACT_LOGGING
+#ifdef WITH_SENSOR_IMPACT
   impact_.binding = false;
+#endif
+#ifdef WITH_SMPLH_CONTACT_LOGGING
   updateContactForces();
 #endif
   // Keep running the FSM lifecycle and accepting GUI targets during a pause.
@@ -828,7 +1065,7 @@ bool KinovaPositionSSMPFLController::run()
   time_ += solver().dt();
   const bool canSolve = updateSafetyRows();
   updateContacts();
-#ifdef WITH_SMPLH_CONTACT_LOGGING
+#ifdef WITH_SENSOR_IMPACT
   if (impactMode_) {
     auto &x = impact_;
     if (!canSolve && (x.state != "Rest" || x.stamp >= 0))
@@ -841,18 +1078,45 @@ bool KinovaPositionSSMPFLController::run()
       for (size_t i = 0; i < rest_.size(); ++i)
         if (!rest_[i].empty())
           error = std::max(error, std::abs(rest_[i][0] - realRobot().q()[i][0]));
-      if (x.state == "Rest" && !x.trial && x.stamp > .5 &&
+      if (!hardwareImpact_ && x.state == "Rest" && !x.trial && x.stamp > .5 &&
           std::getenv("CBSF_AUTO_START") &&
           std::string(std::getenv("CBSF_AUTO_START")) == "1") {
         ++x.trial;
         x.enter("PreImpact");
       }
-      x.advance(solver().dt(),
-                robot().frame("ImpactPoint").position().translation(), error);
+      Eigen::Vector3d point = robot().frame("ImpactPoint").position().translation();
+      bool aligned = true;
+      bool freshContactSample = true;
+#ifdef WITH_BOTA_HARDWARE
+      if(hardwareImpact_)
+      {
+        point = measuredImpactPoint();
+        aligned = hardwareAligned();
+        freshContactSample = hardware_.newSample;
+        const bool retracting = x.state == "Retract" || x.state == "Approach";
+        if(retracting && !aligned) { x.fault(); }
+      }
+#endif
+      if(x.state != "Fault") { x.advance(solver().dt(), point, error, aligned, freshContactSample); }
       positionTask_->position(x.target);
+#ifdef WITH_BOTA_HARDWARE
+      if(hardwareImpact_)
+      {
+        const bool returning = x.state == "Rest" || x.state == "Complete" || x.state == "Return";
+        hardware_.orientationTask->orientation(returning ? hardware_.homeOrientation : hardware_.impactOrientation);
+      }
+#endif
     }
     if (x.state == "Fault")
+    {
+      holdCommand();
+      return !hardwareImpact_;
+    }
+    if(hardwareImpact_ && (x.state == "Rest" || x.state == "Complete"))
+    {
+      holdCommand();
       return true;
+    }
   }
 #endif
   if(!canSolve) { solverSuccess_ = false; return true; }
@@ -878,12 +1142,12 @@ bool KinovaPositionSSMPFLController::run()
     if(!fallback_ || fallbackReason_ != "QP solve failed") mc_rtc::log::warning("SSM+PFL QP solve failed; retrying next tick");
     fallback_ = true;
     fallbackReason_ = "QP solve failed";
-#ifdef WITH_SMPLH_CONTACT_LOGGING
+#ifdef WITH_SENSOR_IMPACT
     if (impactMode_)
       impact_.fault();
 #endif
     speedPlot_.predicted = std::numeric_limits<double>::quiet_NaN();
-    return true;
+    return !hardwareImpact_;
   }
   // The cyclic position interface sends q directly. Check its actual step in
   // addition to the QP's velocity constraint, including when a damper would
@@ -908,7 +1172,7 @@ bool KinovaPositionSSMPFLController::run()
   {
     // Predict the plotted point's next approach speed from the QP acceleration.
     const Eigen::VectorXd acceleration = rbd::dofToVector(robot().mb(), robot().alphaD());
-#ifdef WITH_SMPLH_CONTACT_LOGGING
+#ifdef WITH_SENSOR_IMPACT
     if (impactMode_) {
       const auto &row = safetyConstraint_->rowData().at(impact_.selectedRow);
       const double slack = row.accelerationBound - solver().dt() * row.directionalJacobian.dot(acceleration);

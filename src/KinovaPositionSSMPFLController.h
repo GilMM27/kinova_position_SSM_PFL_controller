@@ -8,8 +8,14 @@
 #include <mc_tasks/PositionTask.h>
 #include <mc_tasks/PostureTask.h>
 #include <mc_solver/SSMPFLConstraint.h>
-#ifdef WITH_SMPLH_CONTACT_LOGGING
+#ifdef WITH_SENSOR_IMPACT
 #include "SensorImpact.h"
+#endif
+#ifdef WITH_SMPLH_CONTACT_LOGGING
+#include <mc_mujoco/SmplhContactForces.h>
+#endif
+#ifdef WITH_BOTA_HARDWARE
+#include <mc_tasks/OrientationTask.h>
 #endif
 
 #include <array>
@@ -40,10 +46,33 @@ private:
   bool updateSafetyRows();
 
   bool impactMode_ = false;
-#ifdef WITH_SMPLH_CONTACT_LOGGING
+  bool hardwareImpact_ = false;
+#ifdef WITH_SENSOR_IMPACT
   SensorImpact impact_;
   std::vector<std::vector<double>> rest_;
+  ConvexMeasurement impactDistances();
+#endif
+#ifdef WITH_SMPLH_CONTACT_LOGGING
   ConvexMeasurement fixtureDistances();
+#endif
+#ifdef WITH_BOTA_HARDWARE
+  void configureHardwareImpact(const mc_rtc::Configuration & config);
+  ConvexMeasurement hardwareFixtureDistances();
+  Eigen::Vector3d measuredImpactPoint() const;
+  bool hardwareAligned() const;
+  struct HardwareImpact
+  {
+    Eigen::Vector3d face, axis;
+    Eigen::Matrix3d homeOrientation, impactOrientation;
+    std::shared_ptr<mc_tasks::OrientationTask> orientationTask;
+    std::string sensor;
+    double radius = 0, thickness = 0, travel = 0;
+    double contactN = 0, releaseN = 0, maximumN = 0;
+    double orientationTolerance = 0, lateralTolerance = 0;
+    double forceSign = 1, normalForce = 0, sampleAge = 0, readyTime = 0;
+    uint32_t timestamp = 0;
+    bool contact = false, ready = false, newSample = false;
+  } hardware_;
 #endif
   std::string humanName_;
   std::string trackingStatusKey_;
