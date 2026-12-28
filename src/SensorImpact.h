@@ -1,6 +1,7 @@
 #pragma once
 #include <Eigen/Core>
-#include <mc_mujoco/SmplhContactForces.h>
+#include <array>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -15,14 +16,20 @@ struct SensorImpact {
   int trial = 0;
   bool released = false;
   double releaseTime = 0;
-  smplh_contact::Fixture fixture;
+  struct Fixture
+  {
+    bool enabled = false, unexpected = false;
+    double displacement = 0, spring = 0, damping = 0, travel = 0;
+    int contacts = 0;
+    std::array<double, 3> face{}, axis{};
+  } fixture;
   void enter(std::string next) {
     state = next;
     settled = 0;
     elapsed = 0;
   }
   void fault() { enter("Fault"); }
-  void advance(double dt, const Eigen::Vector3d &point, double jointError) {
+  void advance(double dt, const Eigen::Vector3d &point, double jointError, bool aligned = true, bool freshContactSample = true) {
     const auto &f = fixture;
     Eigen::Vector3d axis = Eigen::Map<const Eigen::Vector3d>(f.axis.data());
     Eigen::Vector3d face = Eigen::Map<const Eigen::Vector3d>(f.face.data());
@@ -44,7 +51,7 @@ struct SensorImpact {
     start = face - clearance * axis;
     if (state == "PreImpact") {
       target = start;
-      settled = (point - start).norm() < positionTolerance && std::abs(velocity) < .005 ? settled + dt : 0;
+      settled = aligned && (point - start).norm() < positionTolerance && std::abs(velocity) < .005 ? settled + dt : 0;
       if (settled >= .1) {
         target = face + penetration * axis;
         enter("Approach");
@@ -62,7 +69,8 @@ struct SensorImpact {
       target = start;
       // Require sustained separation before declaring the impact finished.
       // Brief contact gaps can occur as the spring and robot rebound.
-      releaseTime = f.contacts ? 0 : releaseTime + dt;
+      if(f.contacts) { releaseTime = 0; }
+      else if(freshContactSample) { releaseTime += dt; }
       if (releaseTime >= .005)
         released = true;
       if (released && !f.contacts && (point - start).norm() < positionTolerance)

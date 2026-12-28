@@ -12,6 +12,13 @@ if(WITH_SMPLH_CONTACT_LOGGING)
   find_path(SMPLH_CONTACT_INCLUDE_DIR mc_mujoco/SmplhContactForces.h REQUIRED)
 endif()
 
+option(WITH_BOTA_HARDWARE "Build the Bota EtherCAT impact experiment and ROS bridge" OFF)
+if(WITH_BOTA_HARDWARE)
+  find_package(rclcpp REQUIRED)
+  find_package(bota_driver REQUIRED)
+  find_package(Threads REQUIRED)
+endif()
+
 add_subdirectory(src)
 
 set(AROBASE "@")
@@ -33,6 +40,15 @@ if(BUILD_TESTING)
   add_test(NAME kinova_position_ssm_pfl_crb_smoke
     COMMAND kinova_position_ssm_pfl_smoke_test
       "${CMAKE_CURRENT_SOURCE_DIR}/examples/ssm_pfl_example.yaml" crb)
+  if(WITH_BOTA_HARDWARE)
+    add_executable(kinova_bota_impact_smoke_test tests/kinova_bota_impact_smoke.cpp)
+    target_link_libraries(kinova_bota_impact_smoke_test PRIVATE KinovaPositionSSMPFLController mc_rtc::mc_control)
+    add_test(NAME kinova_bota_impact_smoke COMMAND kinova_bota_impact_smoke_test)
+    add_executable(kinova_bota_bridge_smoke_test tests/kinova_bota_bridge_smoke.cpp)
+    target_link_libraries(kinova_bota_bridge_smoke_test PRIVATE mc_rtc::mc_control rclcpp::rclcpp ${bota_driver_TARGETS})
+    add_test(NAME kinova_bota_bridge_smoke COMMAND kinova_bota_bridge_smoke_test $<TARGET_FILE:BotaForceSensor>)
+    set_tests_properties(kinova_bota_bridge_smoke PROPERTIES TIMEOUT 20)
+  endif()
   set_tests_properties(kinova_position_ssm_pfl_smoke kinova_position_ssm_pfl_crb_smoke PROPERTIES
     ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_CURRENT_BINARY_DIR}/src:$ENV{LD_LIBRARY_PATH}")
 endif()
