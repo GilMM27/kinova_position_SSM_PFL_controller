@@ -9,6 +9,7 @@
 #endif
 
 #include <mc_rbdyn/RobotLoader.h>
+#include <mc_rbdyn/SCHAddon.h>
 #include <mc_rtc/gui/Label.h>
 #include <mc_rtc/gui/plot.h>
 #include <RBDyn/MultiBodyConfig.h>
@@ -19,6 +20,7 @@
 #include <exception>
 #include <limits>
 #include <map>
+#include <optional>
 #include <utility>
 
 namespace
@@ -33,7 +35,8 @@ const std::array<const char *, 7> links = {{"joint_1", "joint_2", "joint_3", "jo
 // This controller uses the FSM base for its solver setup but runs no FSM states.
 mc_rtc::Configuration managedConfig(const mc_rtc::Configuration & config)
 {
-  mc_rtc::Configuration managed = config;
+  mc_rtc::Configuration managed;
+  managed.load(config);
   if(managed.has("Managed") && !managed("Managed", false))
     mc_rtc::log::error_and_throw("KinovaPositionSSMPFLController requires Managed: true");
   if(!managed.has("Managed")) managed.add("Managed", true);
@@ -218,23 +221,39 @@ KinovaPositionSSMPFLController::KinovaPositionSSMPFLController(
       safetyConstraint_ = std::move(ssmPfl);
     }
   }
-  if (!safetyConstraint_ ||
-      safetyConstraint_->pairs().size() !=
-          (impactMode_ ? 1 : regions.size()) * links.size())
-    mc_rtc::log::error_and_throw("Kinova requires one ssmPfl constraint with "
-                                 "the configured region/link pairs");
-  for(const auto * name : regions)
-    if (!impactMode_ && !safetyConstraint_->regions().count(name))
-      mc_rtc::log::error_and_throw("Missing SSM+PFL region {}", name);
+  if(!config.has("SSMPFL")) mc_rtc::log::error_and_throw("Missing SSMPFL input configuration");
+  const auto safety = config("SSMPFL");
+  if(!safetyConstraint_) mc_rtc::log::error_and_throw("Kinova requires one ssmPfl constraint");
+  const auto & parameters = safetyConstraint_->regions();
+  const auto regionCount = impactMode_ ? 1 : parameters.size();
+  if(safetyConstraint_->pairs().size() != regionCount * links.size())
+    mc_rtc::log::error_and_throw("Kinova requires the configured SSM+PFL region/link pairs");
+  if(!impactMode_ && safety.has("HumanConvexes"))
+  {
+    const auto hulls = static_cast<std::map<std::string, std::vector<std::string>>>(safety("HumanConvexes"));
+    if(!safety.has("HumanRobot") || hulls.empty())
+      mc_rtc::log::error_and_throw("HumanConvexes requires HumanRobot and at least one region");
+    for(const auto & [region, names] : hulls)
+    {
+      if(!parameters.count(region)) mc_rtc::log::error_and_throw("Missing SSM+PFL parameter row for {}", region);
+      if(names.empty()) mc_rtc::log::error_and_throw("No human collision hull for {}", region);
+    }
+    for(const auto & [region, values] : parameters)
+      if(!hulls.count(region)) mc_rtc::log::error_and_throw("No human collision hull for {}", region);
+  }
+  else if(!impactMode_ && safety.has("HumanRobot"))
+  {
+    if(parameters.size() != regions.size()) mc_rtc::log::error_and_throw("Incorrect SMPL-H region count");
+    for(const auto * name : regions)
+      if(!parameters.count(name)) mc_rtc::log::error_and_throw("Missing SSM+PFL region {}", name);
+  }
   for(const auto * link : links)
     if(std::none_of(safetyConstraint_->pairs().begin(), safetyConstraint_->pairs().end(),
                     [link](const auto & pair) { return pair.second == link; }))
       mc_rtc::log::error_and_throw("Missing SSM+PFL link {}", link);
-  if(!config.has("SSMPFL")) mc_rtc::log::error_and_throw("Missing SSMPFL input configuration");
-  const auto safety = config("SSMPFL");
   safety("MaxSampleAgeSeconds", maxSampleAge_);
   if (!impactMode_ && safety.has("HumanRobot")) {
-    configureConvexDistances(safety("HumanRobot"));
+    configureConvexDistances(safety("HumanRobot"), safety);
   }
   safety("MaxModelWitnessErrorM", maxModelWitnessError_);
   if(!std::isfinite(maxSampleAge_) || maxSampleAge_ <= 0
@@ -447,9 +466,28 @@ void KinovaPositionSSMPFLController::updateContactForces()
 }
 #endif
 
-void KinovaPositionSSMPFLController::configureConvexDistances(const std::string & humanName)
+void KinovaPositionSSMPFLController::configureConvexDistances(const std::string & humanName,
+                                                                const mc_rtc::Configuration & safety)
 {
-  safetyConstraint_->configureConvexPairs(robots().robot(humanName));
+  auto & human = robots().robot(humanName);
+  if(safety.has("HumanAdditionalConvexes"))
+  {
+    const auto additional = safety("HumanAdditionalConvexes");
+    for(const auto & name : additional.keys())
+    {
+      if(human.convexes().count(name))
+        mc_rtc::log::error_and_throw("Additional human collision hull already exists: {}", name);
+      const auto hull = additional(name);
+      auto shape = std::make_shared<sch::S_Polyhedron>();
+      shape->constructFromFile(hull("File"));
+      if(shape->getTrianglesNumber() < 4)
+        mc_rtc::log::error_and_throw("Invalid human collision hull {}", name);
+      human.addConvex(name, hull("Body"), std::move(shape));
+    }
+  }
+  safetyConstraint_->configureConvexPairs(human,
+      safety("HumanConvexes", std::map<std::string, std::vector<std::string>>{}));
+  trackingStatusKey_ = safety("TrackingStatusKey", "SMPLHTracking::" + humanName);
   humanName_ = humanName;
   convexSnapshot_.regions.reserve(safetyConstraint_->pairs().size());
   logger().addLogEntry("SSMPFL_convex_query_seconds", [this]() { return convexQuerySeconds_; });
@@ -462,7 +500,7 @@ KinovaPositionSSMPFLController::ConvexMeasurement KinovaPositionSSMPFLController
   convexSnapshot_.regions.clear();
   convexQuerySeconds_ = 0.;
   if(humanName_.empty()) { return ConvexMeasurement::NoHuman; }
-  const auto key = "SMPLHTracking::" + humanName_;
+  const auto & key = trackingStatusKey_;
   if(!datastore().has(key))
   {
     convexSnapshot_.error = "tracking status unavailable";
@@ -824,7 +862,15 @@ bool KinovaPositionSSMPFLController::run()
     awaitingPositionTarget_ = false;
   }
   const auto previousCommand = robot().mbc();
+  // The human is an externally measured state. TVM integrates all articulated
+  // robots, including the human, using their velocities after a successful QP.
+  // Preserve the tracking sample (including its measured velocity) so that
+  // both the next distance query and MuJoCo see the last received pose.
+  auto * human = humanName_.empty() ? nullptr : &robots().robot(humanName_);
+  std::optional<rbd::MultiBodyConfig> humanSample;
+  if(human) { humanSample = human->mbc(); }
   solverSuccess_ = solver().run(mc_solver::FeedbackType::None);
+  if(human) { human->mbc() = std::move(*humanSample); }
   if(!solverSuccess_)
   {
     robot().mbc() = previousCommand;
