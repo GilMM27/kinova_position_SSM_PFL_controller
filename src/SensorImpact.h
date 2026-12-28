@@ -13,6 +13,7 @@ struct SensorImpact {
   double positionTolerance = .002;
   size_t selectedRow = 0;
   bool binding = false;
+  bool pauseBeforeApproach = false;
   int trial = 0;
   bool released = false;
   double releaseTime = 0;
@@ -29,6 +30,16 @@ struct SensorImpact {
     elapsed = 0;
   }
   void fault() { enter("Fault"); }
+  void releaseApproach() {
+    if (state != "PreImpactHold")
+      return;
+    Eigen::Vector3d axis = Eigen::Map<const Eigen::Vector3d>(fixture.axis.data());
+    Eigen::Vector3d face = Eigen::Map<const Eigen::Vector3d>(fixture.face.data());
+    target = face + penetration * axis;
+    enter("Approach");
+    released = false;
+    releaseTime = 0;
+  }
   void advance(double dt, const Eigen::Vector3d &point, double jointError, bool aligned = true, bool freshContactSample = true) {
     const auto &f = fixture;
     Eigen::Vector3d axis = Eigen::Map<const Eigen::Vector3d>(f.axis.data());
@@ -44,19 +55,27 @@ struct SensorImpact {
       target = home;
       return;
     }
+    start = face - clearance * axis;
+    if (state == "PreImpactHold") {
+      target = start;
+      return;
+    }
     if (elapsed > 10) {
       fault();
       return;
     }
-    start = face - clearance * axis;
     if (state == "PreImpact") {
       target = start;
       settled = aligned && (point - start).norm() < positionTolerance && std::abs(velocity) < .005 ? settled + dt : 0;
       if (settled >= .1) {
-        target = face + penetration * axis;
-        enter("Approach");
-        released = false;
-        releaseTime = 0;
+        if (pauseBeforeApproach) {
+          enter("PreImpactHold");
+        } else {
+          target = face + penetration * axis;
+          enter("Approach");
+          released = false;
+          releaseTime = 0;
+        }
       }
     }
     if (state == "Approach") {

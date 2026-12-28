@@ -34,6 +34,7 @@ SensorImpact:
   ContactForceN: 2.0
   ReleaseForceN: 1.0
   MaxForceN: 20.0
+  PauseBeforeApproach: true
 PositionTask: {Weight: 50, Stiffness: 10}
 PostureTask: {Weight: 0.01, Stiffness: 25}
 SSMPFL: {MaxSampleAgeSeconds: 0.1, MaxModelWitnessErrorM: 0.1}
@@ -65,6 +66,15 @@ constraints:
     throw std::runtime_error("Missing trial Start action");
   auto * task = dynamic_cast<mc_tasks::PositionTask *>(controller.solver().tasks().front());
   if(!task) throw std::runtime_error("Missing impact position task");
+  for(int tick = 0; tick < 2000; ++tick)
+  {
+    ++sample.timestamp;
+    controller.realRobot().mbc() = controller.robot().mbc();
+    if(!controller.run() || (task->position() - home).norm() > 1e-8)
+      throw std::runtime_error("PreImpactHold did not stop before Approach");
+  }
+  if(!controller.gui()->handleRequest({"SensorImpact"}, "Continue to Approach", {}))
+    throw std::runtime_error("Missing Continue to Approach action");
   bool approached = false;
   for(int tick = 0; tick < 6000; ++tick)
   {

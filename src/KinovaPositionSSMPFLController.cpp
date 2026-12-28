@@ -111,6 +111,7 @@ KinovaPositionSSMPFLController::KinovaPositionSSMPFLController(
     cfg("Clearance", x.clearance);
     cfg("TargetPenetration", x.penetration);
     cfg("PositionTolerance", x.positionTolerance);
+    x.pauseBeforeApproach = cfg("PauseBeforeApproach", false);
     if (!std::isfinite(x.positionTolerance) || x.positionTolerance <= 0)
       throw std::runtime_error("SensorImpact.PositionTolerance must be positive and finite");
     if (!(x.clearance > 0 && x.penetration > 0 &&
@@ -154,6 +155,13 @@ KinovaPositionSSMPFLController::KinovaPositionSSMPFLController(
                                 ++impact_.trial;
                                 impact_.enter("PreImpact");
                               }
+                            }),
+        mc_rtc::gui::Button("Continue to Approach",
+                            [this]() {
+#ifdef WITH_BOTA_HARDWARE
+                              if (!hardwareImpact_ || (hardware_.ready && hardwareAligned()))
+#endif
+                                impact_.releaseApproach();
                             }),
         mc_rtc::gui::Button("Abort", [this]() { impact_.fault(); }),
         mc_rtc::gui::Button("Reset", [this]() {
